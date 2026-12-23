@@ -214,6 +214,10 @@ class IncrementAssembly(AssemblyBase):
         self.mesh = self.source.mesh
         self.committed = self.global_vector = np.zeros(problem.n_dof)
         self.pending = False
+        self._trial_displacement = None
+        self._reset_epoch = getattr(problem, "_reset_epoch", 0)
+        self._expected_iter = getattr(problem, "_NonLinear__iter", 0)
+        self._used = False
         self._model_fingerprint = (
             problem._model_fingerprint(self.source)
             if hasattr(problem, "_model_fingerprint")
@@ -242,8 +246,20 @@ class IncrementAssembly(AssemblyBase):
             raise ValueError("Wrong problem or inactive assembly")
         self.to_start(pb)
         displacement, count = self.solve_trial(pb, limit, tolerance)
-        self.pending = displacement is not None
-        return displacement, count
+        if displacement is None:
+            self._trial_displacement = None
+            self.pending = False
+            return None, count
+        trial = np.asarray(displacement)
+        if (
+            trial.shape != (pb.n_dof,)
+            or trial.dtype.kind not in "fiu"
+            or not np.isfinite(trial).all()
+        ):
+            raise ValueError("Invalid external displacement")
+        self._trial_displacement = np.array(trial, dtype=np.float64, copy=True)
+        self.pending = True
+        return self._trial_displacement.copy(), count
 
     def solve_trial(self, pb, limit, tolerance):
         """Return total displacement (None on nonconvergence) and iteration count."""
@@ -291,15 +307,21 @@ class IncrementAssembly(AssemblyBase):
             raise
         self.committed = forces
         self.pending = False
+        self._trial_displacement = None
+        self._used = True
 
     def to_start(self, pb):
         self.global_vector = self.committed
         self.pending = False
+        self._trial_displacement = None
 
     def rollback(self, pb):
         """Override to release trial buffers, then call the base method."""
         self.to_start(pb)
 
     def reset(self):
+        self.committed = self.global_vector = np.zeros(self.problem.n_dof)
+        self.pending = False
+        self._trial_displacement = None
         self.source.reset()
         self.problem.change_assembly(self.source, update=False)

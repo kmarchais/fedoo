@@ -1050,3 +1050,240 @@ def test_tiny_prescribed_displacement_cannot_be_bypassed_by_zeros():
         increment_solver=lambda p, m, t: (exact, 1),
     )
     np.testing.assert_allclose(pb.get_dof_solution(), exact, rtol=1e-14, atol=0.0)
+
+
+def test_resident_wrapper_safety_tl_normalization_bound_methods_and_host_only(
+    monkeypatch,
+):
+    import functools
+
+    ref = plate()
+    solution = solve(ref)
+    force = ref.get_ext_forces().copy()
+
+    class TrackedResident(IncrementAssembly):
+        def __init__(self, pb, *, reject_reuse=False):
+            super().__init__(pb)
+            self.commits = 0
+            self.rollbacks = 0
+            self.reuse_calls = 0
+            self.reject_reuse = reject_reuse
+
+        def solve_trial(self, pb, limit, tolerance):
+            _, _, predictor = displacement_data(pb)
+            pull = pb.mesh.node_sets["right"][0]
+            scale = predictor[pull] / solution[pull]
+            self.force = scale * force
+            return scale * solution, 1
+
+        def internal_force(self):
+            return self.force
+
+        def accept(self, pb):
+            self.commits += 1
+            return {}
+
+        def rollback(self, pb):
+            self.rollbacks += 1
+            super().rollback(pb)
+
+        def validate_reuse(self, pb):
+            self.reuse_calls += 1
+            if self.reject_reuse:
+                raise RuntimeError("reuse forbidden")
+
+    # 1) Wrappers defining separate commit/rollback hooks are rejected upfront.
+    pb_w = plate()
+    res_w = TrackedResident(pb_w)
+    pb_w.change_assembly(res_w, update=False)
+
+    class CustomHookWrapper:
+        def __call__(self, p, limit, tol):
+            return res_w(p, limit, tol)
+
+        def rollback(self, p):
+            res_w.rollback(p)
+
+    with pytest.raises(TypeError, match="separate commit or rollback"):
+        pb_w.nlsolve(
+            dt=0.5,
+            tmax=1.0,
+            update_dt=False,
+            print_info=0,
+            increment_solver=CustomHookWrapper(),
+        )
+    assert res_w.commits == 0 and res_w.rollbacks == 0
+
+    # 2) Wrapper tampering with returned free DOFs after resident trial is rejected.
+    pb_t = plate()
+    res_t = TrackedResident(pb_t)
+    pb_t.change_assembly(res_t, update=False)
+
+    def tamper_free(p, limit, tol):
+        disp, count = res_t(p, limit, tol)
+        tampered = disp.copy()
+        tampered[p._dof_free] += 1.0
+        return tampered, count
+
+    with pytest.raises(ValueError, match="does not match"):
+        pb_t.nlsolve(
+            dt=0.5,
+            tmax=1.0,
+            update_dt=False,
+            print_info=0,
+            increment_solver=tamper_free,
+        )
+    assert res_t.commits == 0 and not res_t.pending
+
+    # 3) Named factory returning functools.partial(resident) still runs resident.validate_reuse.
+    created_res = []
+
+    def partial_factory(problem):
+        r = TrackedResident(problem, reject_reuse=True)
+        problem.change_assembly(r, update=False)
+        created_res.append(r)
+        return functools.partial(r)
+
+    monkeypatch.setattr(
+        "fedoo.problem.non_linear._load_solver", lambda *_: partial_factory
+    )
+    pb_n = plate()
+    right_n = pb_n.mesh.node_sets["right"]
+    pb_n.bc.remove(list(pb_n.bc.list_all())[-1])
+    bc_n = pb_n.bc.add("Dirichlet", right_n, "DispX", 0.5e-2)
+    pb_n.nlsolve(
+        t0=0.0, dt=0.5, tmax=0.5, update_dt=False, print_info=0, increment_solver="demo"
+    )
+    assert created_res[0].commits == 1 and created_res[0].reuse_calls == 0
+    pb_n.bc.remove(bc_n)
+    pb_n.bc.add("Dirichlet", right_n, "DispX", 1e-2)
+    with pytest.raises(RuntimeError, match="reuse forbidden"):
+        pb_n.nlsolve(
+            t0=0.5,
+            dt=0.5,
+            tmax=1.0,
+            update_dt=False,
+            print_info=0,
+            increment_solver="demo",
+        )
+    assert created_res[0].reuse_calls == 1
+
+    # 4) Reattaching a previously solved resident after reset() is rejected.
+    pb_r = plate()
+    res_r = TrackedResident(pb_r)
+    pb_r.change_assembly(res_r, update=False)
+    pb_r.nlsolve(
+        t0=0.0, dt=0.5, tmax=0.5, update_dt=False, print_info=0, increment_solver=res_r
+    )
+    pb_r.reset()
+    pb_r.change_assembly(res_r, update=False)
+    with pytest.raises(RuntimeError, match="after problem.reset"):
+        pb_r.nlsolve(
+            t0=0.0,
+            dt=0.5,
+            tmax=0.5,
+            update_dt=False,
+            print_info=0,
+            increment_solver=res_r,
+        )
+
+    # 5) Total-Lagrangian (nlgeom="TL") Simcoon models do not falsely fail initialization.
+    for dim, elm in (("2Dplane", "tri3"), ("3D", "hex8")):
+        fd.ModelingSpace(dim)
+        mesh_tl = (
+            fd.mesh.rectangle_mesh(3, 3, elm_type=elm)
+            if dim == "2Dplane"
+            else fd.mesh.box_mesh(2, 2, 2, elm_type=elm)
+        )
+        props = np.array([210000.0, 0.3, 0.0, 250.0, 1000.0, 1.0])
+        for umat_name, p_arr in (("ELISO", props[:3]), ("EPICP", props)):
+            law_tl = fd.constitutivelaw.Simcoon(umat_name, p_arr, tangent_mode=2)
+            wf_tl = fd.weakform.StressEquilibrium(law_tl, nlgeom="TL")
+            asm_tl = fd.Assembly.create(wf_tl, mesh_tl)
+            ref_tl = fd.problem.NonLinear(
+                fd.Assembly.create(
+                    fd.weakform.StressEquilibrium(
+                        fd.constitutivelaw.Simcoon(umat_name, p_arr, tangent_mode=2),
+                        nlgeom="TL",
+                    ),
+                    mesh_tl,
+                ),
+                nlgeom="TL",
+            )
+            ref_tl.bc.add("Dirichlet", mesh_tl.node_sets["left"], "Disp", 0.0)
+            ref_tl.bc.add("Dirichlet", mesh_tl.node_sets["right"], "DispX", 1e-4)
+            ref_tl.set_solver("direct_scipy")
+            ref_tl.set_nr_criterion("Force")
+            ref_tl.nlsolve(dt=1.0, tmax=1.0, update_dt=False, print_info=0)
+            sol_tl = ref_tl.get_dof_solution().copy()
+            f_tl = ref_tl.get_ext_forces().copy()
+
+            pb_tl = fd.problem.NonLinear(asm_tl, nlgeom="TL")
+            pb_tl.bc.add("Dirichlet", mesh_tl.node_sets["left"], "Disp", 0.0)
+            pb_tl.bc.add("Dirichlet", mesh_tl.node_sets["right"], "DispX", 1e-4)
+            pb_tl.set_solver("direct_scipy")
+            pb_tl.set_nr_criterion("Force")
+
+            class TLResident(IncrementAssembly):
+                def solve_trial(self, pb, limit, tolerance, _s=sol_tl, _f=f_tl):
+                    self.force = _f
+                    return _s, 1
+
+                def internal_force(self):
+                    return self.force
+
+                def accept(self, pb):
+                    return {}
+
+            res_tl = TLResident(pb_tl)
+            pb_tl.change_assembly(res_tl, update=False)
+            pb_tl.nlsolve(
+                dt=1.0,
+                tmax=1.0,
+                update_dt=False,
+                print_info=0,
+                increment_solver=res_tl,
+            )
+            np.testing.assert_allclose(pb_tl.get_dof_solution(), sol_tl, atol=1e-12)
+
+    # 6) Mutable bound-method hardening object changes are caught in fingerprint.
+    class MutableHardening:
+        def __init__(self, modulus):
+            self.modulus = modulus
+
+        def value(self, p):
+            return self.modulus * np.asarray(p)
+
+        def deriv(self, p):
+            return np.full_like(np.asarray(p, dtype=float), self.modulus)
+
+    fd.ModelingSpace("2Dplane")
+    mesh_bm = fd.mesh.rectangle_mesh(3, 3, elm_type="tri3")
+    ep_bm = fd.constitutivelaw.ElastoPlasticity(1e3, 0.3, 10.0)
+    hard = MutableHardening(100.0)
+    ep_bm.set_hardening_function(
+        "user", hardening_function=hard.value, hardening_function_derivative=hard.deriv
+    )
+    pb_bm = fd.problem.NonLinear(
+        fd.Assembly.create(fd.weakform.StressEquilibrium(ep_bm), mesh_bm, n_elm_gp=1)
+    )
+    pb_bm.bc.add("Dirichlet", mesh_bm.node_sets["left"], "Disp", 0.0)
+    pb_bm.bc.add("Dirichlet", mesh_bm.node_sets["right"], "DispX", 1e-2)
+    pb_bm.set_nr_criterion("Force")
+    res_bm = TrackedResident(pb_bm)
+    pb_bm.change_assembly(res_bm, update=False)
+    hard.modulus = 1000.0
+    with pytest.raises(RuntimeError, match="configuration changed"):
+        pb_bm.nlsolve(
+            dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res_bm
+        )
+
+    # 7) Host-only solves do not run fingerprinting and tolerate structured NumPy scalars.
+    pb_host = plate()
+    struct_dt = np.dtype([("tag", "i4"), ("vec", "f8", 2)])
+    pb_host.assembly.weakform.constitutivelaw.meta = np.array(
+        (1, [2.0, 3.0]), dtype=struct_dt
+    )[()]
+    # Both host-only solve AND explicit fingerprinting must handle structured np.void cleanly.
+    pb_host.nlsolve(dt=0.5, tmax=1.0, update_dt=False, print_info=0)
+    assert isinstance(pb_host._model_fingerprint(), tuple)

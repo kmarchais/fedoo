@@ -65,11 +65,44 @@ def test_folded_quad_is_rejected_while_clockwise_quad_succeeds():
 
 
 def test_folded_hex8_is_rejected():
-    folded = np.asarray(get_element("hex8")(8).xi_nd, dtype=float).copy()
+    xi = np.asarray(get_element("hex8")(8).xi_nd, dtype=float)
+    folded = xi.copy()
     folded[6] = [0.0, 0.0, 0.0]
     for kind, count in (("hex8", 8), ("hex8", 1), ("hex8r", 1)):
         with pytest.raises(ValueError, match="Jacobian"):
             element_operators(kind, folded, [[0, 1, 2, 3, 4, 5, 6, 7]], count)
+
+    # Interior fold where all 8 corners and all 8 Gauss points have det J > 0,
+    # yet det J(0, 0, 0.4) = -0.03 < 0.
+    interior_fold = np.column_stack(
+        (
+            (1.0 - 2.0 * xi[:, 2]) * xi[:, 0] + 0.1 * xi[:, 1],
+            (1.0 - 3.0 * xi[:, 2]) * xi[:, 1] - 0.1 * xi[:, 0],
+            xi[:, 2],
+        )
+    )
+    for kind, count in (("hex8", 8), ("hex8", 1), ("hex8r", 1)):
+        with pytest.raises(ValueError, match="Jacobian"):
+            element_operators(kind, interior_fold, [[0, 1, 2, 3, 4, 5, 6, 7]], count)
+
+    # A valid strongly twisted Hex8 whose initial Bernstein bound is negative
+    # is proven positive by subdivision and accepted.
+    valid_twist = np.column_stack(
+        (
+            (1.0 - 2.0 * xi[:, 2]) * xi[:, 0] + 0.25 * xi[:, 1],
+            (1.0 - 3.0 * xi[:, 2]) * xi[:, 1] - 0.25 * xi[:, 0],
+            xi[:, 2],
+        )
+    )
+    grad, weights = element_operators(
+        "hex8", valid_twist, [[0, 1, 2, 3, 4, 5, 6, 7]], 8
+    )
+    assert np.isfinite(grad).all() and np.all(weights > 0)
+
+
+def test_1d_elements_are_rejected_with_value_error():
+    with pytest.raises(ValueError, match="2D or 3D"):
+        element_operators("lin2", np.array([[0.0], [1.0]]), [[0, 1]], 2)
 
 
 @pytest.mark.parametrize("kind", ["tri3", "tri3r"])
