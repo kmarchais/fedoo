@@ -132,8 +132,13 @@ def _eval_det(dn_flat, n_pts, elem_coords, ndim):
         n_pts, ndim, -1, ndim
     )
     if ndim == 2:
-        return (jac[:, 0, :, 0] * jac[:, 1, :, 1] - jac[:, 0, :, 1] * jac[:, 1, :, 0]).T
-    return (
+        det = (jac[:, 0, :, 0] * jac[:, 1, :, 1] - jac[:, 0, :, 1] * jac[:, 1, :, 0]).T
+        scale = (
+            np.hypot(jac[:, 0, :, 0], jac[:, 0, :, 1])
+            * np.hypot(jac[:, 1, :, 0], jac[:, 1, :, 1])
+        ).T
+        return det, scale
+    det = (
         jac[:, 0, :, 0]
         * (jac[:, 1, :, 1] * jac[:, 2, :, 2] - jac[:, 1, :, 2] * jac[:, 2, :, 1])
         - jac[:, 0, :, 1]
@@ -141,10 +146,21 @@ def _eval_det(dn_flat, n_pts, elem_coords, ndim):
         + jac[:, 0, :, 2]
         * (jac[:, 1, :, 0] * jac[:, 2, :, 1] - jac[:, 1, :, 1] * jac[:, 2, :, 0])
     ).T
+    scale = (
+        np.linalg.norm(jac[:, 0], axis=-1)
+        * np.linalg.norm(jac[:, 1], axis=-1)
+        * np.linalg.norm(jac[:, 2], axis=-1)
+    ).T
+    return det, scale
 
 
-def _normalize_det_sign(det, ndim):
-    if not np.isfinite(det).all() or np.any(det == 0.0):
+def _normalize_det_sign(det, scale, ndim):
+    if (
+        not np.isfinite(det).all()
+        or not np.isfinite(scale).all()
+        or np.any(np.abs(det) <= 1e-12 * scale)
+        or np.any(det == 0.0)
+    ):
         return None
     if ndim == 2:
         if np.any((det > 0.0).any(axis=1) & (det < 0.0).any(axis=1)):
@@ -160,7 +176,9 @@ def _tensor_jacobian_valid(geom_cls, elem_coords, ndim, deg, max_depth=6):
         return True
     _, l2b, s_left, s_right = _tensor_ops_1d(deg)
     dn_flat, n_pts = _tensor_dn_flat(geom_cls, ndim, deg)
-    det = _normalize_det_sign(_eval_det(dn_flat, n_pts, elem_coords, ndim), ndim)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        det, scale = _eval_det(dn_flat, n_pts, elem_coords, ndim)
+    det = _normalize_det_sign(det, scale, ndim)
     if det is None:
         return False
     bern = det.reshape((-1,) + (deg + 1,) * ndim)
@@ -192,7 +210,9 @@ def _simplex_jacobian_valid(geom_cls, elem_coords, ndim, deg, max_depth=5):
     if len(elem_coords) == 0:
         return True
     dn_flat, n_pts, l2b_t, corners, splits = _simplex_ops(geom_cls, ndim, deg)
-    det = _normalize_det_sign(_eval_det(dn_flat, n_pts, elem_coords, ndim), ndim)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        det, scale = _eval_det(dn_flat, n_pts, elem_coords, ndim)
+    det = _normalize_det_sign(det, scale, ndim)
     if det is None:
         return False
     bern = det @ l2b_t
@@ -209,14 +229,21 @@ def _simplex_jacobian_valid(geom_cls, elem_coords, ndim, deg, max_depth=5):
     return False
 
 
+def _resolve_rule(elm_type, n_elm_gp):
+    cls = get_element(elm_type)
+    if n_elm_gp is None:
+        n_elm_gp = getattr(cls, "default_n_gp", None)
+        if n_elm_gp is None:
+            n_elm_gp = get_default_n_gp(elm_type)
+    return cls(n_elm_gp), n_elm_gp
+
+
 def reference_rule(elm_type, n_elm_gp=None):
     """Return reference gradients (point, direction, node) and quadrature weights.
 
     Use this small table when a backend computes Jacobians on its own device.
     """
-    if n_elm_gp is None:
-        n_elm_gp = get_default_n_gp(elm_type)
-    rule = get_element(elm_type)(n_elm_gp)
+    rule, _ = _resolve_rule(elm_type, n_elm_gp)
     return (
         np.ascontiguousarray(rule.shape_function_derivative_gp, dtype=float),
         np.ascontiguousarray(rule.w_pg, dtype=float),
@@ -232,9 +259,7 @@ def element_operators(elm_type, nodes, elements, n_elm_gp=None):
     tet4/tet10, hex8/hex20 (and their reduced-integration variants). Planar
     cells accept either consistent winding. Solids require positive orientation.
     """
-    if n_elm_gp is None:
-        n_elm_gp = get_default_n_gp(elm_type)
-    rule = get_element(elm_type)(n_elm_gp)
+    rule, n_elm_gp = _resolve_rule(elm_type, n_elm_gp)
     spec = _VERIFIED_ELEMENTS.get(type(rule))
     if spec is None:
         raise ValueError(f"Unsupported element type {elm_type!r} for element_operators")
@@ -257,20 +282,38 @@ def element_operators(elm_type, nodes, elements, n_elm_gp=None):
     if n_elm_gp == 1 and type(rule) in (Tri3, Tri3r):
         # Constant gradients. Avoid a dense inverse per cell on large meshes.
         x, y = coordinates[cells.T].transpose(2, 0, 1)
-        det = (x[1] - x[0]) * (y[2] - y[0]) - (y[1] - y[0]) * (x[2] - x[0])
-        if not np.isfinite(det).all() or np.any(det == 0):
+        e1x, e1y = x[1] - x[0], y[1] - y[0]
+        e2x, e2y = x[2] - x[0], y[2] - y[0]
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            det = e1x * e2y - e1y * e2x
+            det_scale = np.hypot(e1x, e1y) * np.hypot(e2x, e2y)
+            if (
+                not np.isfinite(det).all()
+                or not np.isfinite(det_scale).all()
+                or np.any(det == 0.0)
+                or np.any(np.abs(det) <= 1e-12 * det_scale)
+            ):
+                raise ValueError("Invalid element Jacobian")
+            grad = np.empty((2, 3, len(cells)))
+            grad[0] = y[1] - y[2], y[2] - y[0], y[0] - y[1]
+            grad[1] = x[2] - x[1], x[0] - x[2], x[1] - x[0]
+            grad /= det
+            weights = (np.abs(det) * 0.5)[None]
+        if (
+            not np.isfinite(grad).all()
+            or not np.isfinite(weights).all()
+            or np.any(weights <= 0.0)
+        ):
             raise ValueError("Invalid element Jacobian")
-        grad = np.empty((2, 3, len(cells)))
-        grad[0] = y[1] - y[2], y[2] - y[0], y[0] - y[1]
-        grad[1] = x[2] - x[1], x[0] - x[2], x[1] - x[0]
-        grad /= det
-        return grad.transpose(2, 0, 1)[None], (np.abs(det) * 0.5)[None]
+        return grad.transpose(2, 0, 1)[None], weights
     elem_coords = coordinates[cells]
     try:
         rule.compute_jacobian_with_inverse(elem_coords)
     except np.linalg.LinAlgError as error:
         raise ValueError("Singular element Jacobian") from error
-    signed_det = np.linalg.det(rule.jacobian_matrix)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        signed_det = np.linalg.det(rule.jacobian_matrix)
+        det_scale = np.prod(np.linalg.norm(rule.jacobian_matrix, axis=-1), axis=-1)
     if family == "tensor":
         if not _tensor_jacobian_valid(geom_cls, elem_coords, coordinates.shape[1], deg):
             raise ValueError("Invalid element Jacobian")
@@ -282,7 +325,9 @@ def element_operators(elm_type, nodes, elements, n_elm_gp=None):
     if (
         not np.isfinite(rule.detJ).all()
         or not np.isfinite(signed_det).all()
-        or np.any(signed_det == 0)
+        or not np.isfinite(det_scale).all()
+        or np.any(signed_det == 0.0)
+        or np.any(np.abs(signed_det) <= 1e-12 * det_scale)
         or (coordinates.shape[1] == 3 and np.any(signed_det < 0))
         or (
             coordinates.shape[1] == 2
@@ -290,5 +335,15 @@ def element_operators(elm_type, nodes, elements, n_elm_gp=None):
         )
     ):
         raise ValueError("Invalid element Jacobian")
-    gradients = rule.inv_jacobian_matrix @ rule.shape_function_derivative_gp
-    return gradients.swapaxes(0, 1), (rule.detJ * rule.w_pg).T
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        gradients = (
+            rule.inv_jacobian_matrix @ rule.shape_function_derivative_gp
+        ).swapaxes(0, 1)
+        weights = (rule.detJ * rule.w_pg).T
+    if (
+        not np.isfinite(gradients).all()
+        or not np.isfinite(weights).all()
+        or np.any(weights <= 0.0)
+    ):
+        raise ValueError("Invalid element Jacobian")
+    return gradients, weights

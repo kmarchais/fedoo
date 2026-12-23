@@ -145,6 +145,35 @@ def test_unsupported_element_families_are_rejected_with_value_error():
         )
 
 
+def test_coplanar_tet_extreme_thin_triangle_and_quad4r_default_quadrature():
+    # Exactly coplanar integer tet4/tet4r whose det J rounds to +1e-16 must be rejected.
+    coplanar = np.array(
+        [
+            [-1.0, -1.0, 2.0],
+            [-3.0, -1.0, -1.0],
+            [0.0, 0.0, 0.0],
+            [-2.0, 0.0, -3.0],
+        ]
+    )
+    for kind in ("tet4", "tet4r"):
+        with pytest.raises(ValueError, match="Jacobian"):
+            element_operators(kind, coplanar, [[0, 1, 2, 3]])
+
+    # Subnormal-width triangle whose gradients overflow to inf must be rejected.
+    thin_tri = np.array([[0.0, 0.0], [1e-310, 0.0], [0.0, 1.0]])
+    for kind, count in (("tri3", 1), ("tri3r", 1), ("tri3", 3)):
+        with pytest.raises(ValueError, match="Jacobian"):
+            element_operators(kind, thin_tri, [[0, 1, 2]], count)
+
+    # All 16 verified classes work with default quadrature (including quad4r).
+    d, w = reference_rule("quad4r")
+    assert d.shape == (1, 2, 4) and w.shape == (1,)
+    qnodes = np.asarray(get_element("quad4r")(1).xi_nd, dtype=float)
+    grad, weights = element_operators("quad4r", qnodes, [[0, 1, 2, 3]])
+    assert grad.shape == (1, 1, 2, 4)
+    np.testing.assert_allclose(weights, [[4.0]], atol=1e-14)
+
+
 @pytest.mark.parametrize("kind", ["tri3", "tri3r"])
 def test_constant_triangle_gradients_match_full_quadrature(kind):
     nodes = np.array([[0.3, -1.5], [2, 1], [1, 4], [3, 5]])

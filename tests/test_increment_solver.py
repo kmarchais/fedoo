@@ -1520,3 +1520,74 @@ def test_masked_trial_internal_forces_and_displacement_are_rejected():
             print_info=0,
             increment_solver=lambda p, m, t: (masked_u, 1),
         )
+
+
+_GLOBAL_HARDENING_MODULUS = 100.0
+
+
+def _global_hardening(p):
+    return _GLOBAL_HARDENING_MODULUS * np.asarray(p)
+
+
+def _global_dhardening(p):
+    return np.full_like(np.asarray(p, dtype=float), _GLOBAL_HARDENING_MODULUS)
+
+
+def test_slotted_constitutive_law_and_module_global_hardening_detected():
+    global _GLOBAL_HARDENING_MODULUS
+
+    ref = plate()
+    solution = solve(ref)
+    force = ref.get_ext_forces().copy()
+    TrackedResident = _tracked_resident_class(solution, force)
+
+    # 1) Slotted ConstitutiveLaw subclass catches slot mutation.
+    class SlottedElastic(fd.constitutivelaw.ElasticIsotrop):
+        __slots__ = ("_slotted_E",)
+
+        def __init__(self, E, nu):
+            super().__init__(E, nu)
+            self._slotted_E = E
+
+    fd.ModelingSpace("2Dplane")
+    mesh_s = fd.mesh.rectangle_mesh(5, 5, elm_type="tri3")
+    law_s = SlottedElastic(1e3, 0.3)
+    pb_s = fd.problem.NonLinear(
+        fd.Assembly.create(fd.weakform.StressEquilibrium(law_s), mesh_s, n_elm_gp=1)
+    )
+    pb_s.bc.add("Dirichlet", mesh_s.node_sets["left"], "Disp", 0.0)
+    pb_s.bc.add("Dirichlet", mesh_s.node_sets["right"], "DispX", 1e-2)
+    pb_s.set_nr_criterion("Force")
+    res_s = TrackedResident(pb_s)
+    pb_s.change_assembly(res_s, update=False)
+    law_s._slotted_E = 2e3
+    with pytest.raises(RuntimeError, match="configuration changed"):
+        pb_s.nlsolve(
+            dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res_s
+        )
+
+    # 2) Hardening function reading a mutable module-level global is detected.
+    _GLOBAL_HARDENING_MODULUS = 100.0
+    try:
+        mesh_g = fd.mesh.rectangle_mesh(3, 3, elm_type="tri3")
+        ep_g = fd.constitutivelaw.ElastoPlasticity(1e3, 0.3, 10.0)
+        ep_g.set_hardening_function(
+            "user",
+            hardening_function=_global_hardening,
+            hardening_function_derivative=_global_dhardening,
+        )
+        pb_g = fd.problem.NonLinear(
+            fd.Assembly.create(fd.weakform.StressEquilibrium(ep_g), mesh_g, n_elm_gp=1)
+        )
+        pb_g.bc.add("Dirichlet", mesh_g.node_sets["left"], "Disp", 0.0)
+        pb_g.bc.add("Dirichlet", mesh_g.node_sets["right"], "DispX", 1e-2)
+        pb_g.set_nr_criterion("Force")
+        res_g = TrackedResident(pb_g)
+        pb_g.change_assembly(res_g, update=False)
+        _GLOBAL_HARDENING_MODULUS = 1000.0
+        with pytest.raises(RuntimeError, match="configuration changed"):
+            pb_g.nlsolve(
+                dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res_g
+            )
+    finally:
+        _GLOBAL_HARDENING_MODULUS = 100.0

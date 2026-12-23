@@ -96,6 +96,14 @@ def _normalize_nlgeom(wf_nlgeom, pb_nlgeom):
     return value
 
 
+def _code_global_names(code):
+    names = set(code.co_names)
+    for const in code.co_consts:
+        if isinstance(const, types.CodeType):
+            names.update(_code_global_names(const))
+    return names
+
+
 def _snapshot_object_state(obj, seen, depth):
     if depth > 6 or isinstance(obj, (type, types.ModuleType)):
         return (object, id(obj))
@@ -257,6 +265,12 @@ def _snapshot_attr(value, _seen=None, _depth=0):
                     except ValueError:
                         cell_items.append(("empty_cell",))
                 cells = tuple(cell_items)
+            gdict = value.__globals__
+            globals_snap = frozenset(
+                (name, _snapshot_attr(gdict[name], seen, _depth + 1))
+                for name in _code_global_names(value.__code__)
+                if name in gdict
+            )
             return (
                 types.FunctionType,
                 obj_id,
@@ -266,6 +280,7 @@ def _snapshot_attr(value, _seen=None, _depth=0):
                 _snapshot_attr(value.__dict__, seen, _depth + 1)
                 if value.__dict__
                 else None,
+                globals_snap,
             )
         finally:
             seen.remove(obj_id)
@@ -1846,15 +1861,9 @@ class NonLinear(Problem):
             wf_snapshots = []
             for wf in wf_leaves:
                 law = getattr(wf, "constitutivelaw", None)
-                law_dict = getattr(law, "__dict__", None)
-                if law_dict is not None:
-                    law_state = frozenset(
-                        (key, _snapshot_attr(val))
-                        for key, val in law_dict.items()
-                        if key not in _LAW_RUNTIME_ATTRS
-                    )
-                else:
-                    law_state = None
+                law_state = (
+                    None if law is None else _snapshot_object_state(law, set(), 0)
+                )
                 wf_snapshots.append(
                     (
                         id(wf),
