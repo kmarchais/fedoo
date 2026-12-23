@@ -2577,9 +2577,7 @@ class NonLinear(Problem):
                 increment_solver = resolved
                 # A factory may return a wrapper around the assembly it installed.
                 installed = self.__assembly
-                if installed is not prev_assembly and isinstance(
-                    installed, IncrementAssembly
-                ):
+                if isinstance(installed, IncrementAssembly) and factory_options:
                     installed._retained_options = (
                         frozen_options if freezable else _OpaqueValue(),
                         factory_options,

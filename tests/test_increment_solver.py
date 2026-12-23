@@ -2406,7 +2406,10 @@ def test_cached_named_solver_isolates_and_revalidates_retained_options(monkeypat
 
 
 @pytest.mark.parametrize("between_stages", [False, True])
-def test_wrapped_resident_rechecks_retained_options(monkeypatch, between_stages):
+@pytest.mark.parametrize("preinstalled", [False, True])
+def test_wrapped_resident_rechecks_retained_options(
+    monkeypatch, between_stages, preinstalled
+):
     import functools
 
     class Config:
@@ -2420,13 +2423,16 @@ def test_wrapped_resident_rechecks_retained_options(monkeypatch, between_stages)
     Resident = _tracked_resident_class(solution, ref.get_ext_forces().copy())
 
     def factory(problem, cfg):
-        resident = Resident(problem)
+        if not preinstalled:
+            problem.change_assembly(Resident(problem), update=False)
+        resident = problem.assembly
         resident.cfg = cfg
-        problem.change_assembly(resident, update=False)
         return functools.partial(resident)
 
     monkeypatch.setattr("fedoo.problem.non_linear._load_solver", lambda *_: factory)
     pb = plate()
+    if preinstalled:
+        pb.change_assembly(Resident(pb), update=False)
     options = dict(
         increment_solver="wrapped", increment_solver_options={"cfg": Config()}
     )
