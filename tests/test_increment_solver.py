@@ -19,16 +19,19 @@ def plate():
     return p
 
 
-def solve(p, solver=None, adaptive=False, **options):
-    p.nlsolve(
-        dt=0.5,
-        tmax=1.0,
-        update_dt=adaptive,
-        tol_nr=1e-8,
+def run_stage(problem, solver=None, *, tmax=1.0, dt=0.5, update_dt=False, **options):
+    problem.nlsolve(
+        dt=dt,
+        tmax=tmax,
+        update_dt=update_dt,
         print_info=0,
         increment_solver=solver,
         **options,
     )
+
+
+def solve(p, solver=None, adaptive=False, **options):
+    run_stage(p, solver, update_dt=adaptive, tol_nr=1e-8, **options)
     return p.get_dof_solution().copy()
 
 
@@ -355,14 +358,7 @@ def test_invalid_kinematic_state_triggers_rollback_and_step_cut(stage):
 
     trial = CutOnce(expected)
     pb.set_nr_criterion("Force")
-    pb.nlsolve(
-        dt=0.5,
-        tmax=1.0,
-        update_dt=True,
-        tol_nr=1e-10,
-        print_info=0,
-        increment_solver=trial,
-    )
+    run_stage(pb, trial, update_dt=True, tol_nr=1e-10)
     assert trial.rejections == 1
     assert trial.commits >= 2
     np.testing.assert_allclose(pb.get_dof_solution(), expected, atol=1e-12)
@@ -504,6 +500,7 @@ def test_commit_failure_restores_fields_without_materializing_lazy_loaders():
     pb.change_assembly(solver, update=False)
     with pytest.raises(TypeError, match="mapping"):
         solve(pb, solver)
+    IncrementAssembly(pb)  # Capturing initial state must leave lazy fields unloaded.
     assert not loaded
     assert pb.time == 0.5
     np.testing.assert_allclose(pb.get_dof_solution(), 0.5 * solution)
@@ -556,19 +553,7 @@ def test_named_resident_solver_reuses_across_stages_and_blocks_broken_fallback(
     force = reference.get_ext_forces().copy()
     created = []
 
-    class StageAssembly(IncrementAssembly):
-        def solve_trial(self, pb, limit, tolerance):
-            _, _, predictor = displacement_data(pb)
-            pull = pb.mesh.node_sets["right"][0]
-            scale = predictor[pull] / solution[pull]
-            self.force = scale * force
-            return scale * solution, 1
-
-        def internal_force(self):
-            return self.force
-
-        def accept(self, pb):
-            return {}
+    StageAssembly = _tracked_resident_class(solution, force)
 
     def factory(problem, *, fallback="raise"):
         if fallback == "cpu" and problem._initialized:
@@ -585,44 +570,30 @@ def test_named_resident_solver_reuses_across_stages_and_blocks_broken_fallback(
     pb.bc.remove(list(pb.bc.list_all())[-1])
     stage1 = pb.bc.add("Dirichlet", right, "DispX", 0.5e-2)
     pb.set_nr_criterion("Force")
-    pb.nlsolve(
-        t0=0.0, dt=0.5, tmax=0.5, update_dt=False, print_info=0, increment_solver="demo"
-    )
+    run_stage(pb, "demo", t0=0.0, tmax=0.5)
     np.testing.assert_allclose(pb.get_dof_solution(), 0.5 * solution, atol=1e-12)
 
     pb.bc.remove(stage1)
     stage2 = pb.bc.add("Dirichlet", right, "DispX", 1e-2)
-    pb.nlsolve(
-        t0=0.5, dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver="demo"
-    )
+    run_stage(pb, "demo", t0=0.5)
     assert len(created) == 1
     np.testing.assert_allclose(pb.get_dof_solution(), solution, atol=1e-12)
 
     # A fallback returning None while IncrementAssembly is still installed fails loudly
     # without destroying the cached solver so retrying the original name still works.
     with pytest.raises(RuntimeError, match="IncrementAssembly"):
-        pb.nlsolve(
-            t0=1.0,
-            dt=0.5,
-            tmax=1.5,
-            update_dt=False,
-            print_info=0,
-            increment_solver="demo",
-            increment_solver_options={"fallback": "cpu"},
+        run_stage(
+            pb, "demo", t0=1.0, tmax=1.5, increment_solver_options={"fallback": "cpu"}
         )
     with pytest.raises(RuntimeError, match="IncrementAssembly"):
-        pb.nlsolve(t0=1.0, dt=0.5, tmax=1.5, update_dt=False, print_info=0)
-    pb.nlsolve(
-        t0=1.0, dt=0.5, tmax=1.5, update_dt=False, print_info=0, increment_solver="demo"
-    )
+        run_stage(pb, t0=1.0, tmax=1.5)
+    run_stage(pb, "demo", t0=1.0, tmax=1.5)
     assert len(created) == 1
 
     pb.reset()
     pb.bc.remove(stage2)
     pb.bc.add("Dirichlet", right, "DispX", 0.5e-2)
-    pb.nlsolve(
-        t0=0.0, dt=0.5, tmax=0.5, update_dt=False, print_info=0, increment_solver="demo"
-    )
+    run_stage(pb, "demo", t0=0.0, tmax=0.5)
     assert len(created) == 2
 
 
@@ -634,19 +605,7 @@ def test_cached_named_solver_detects_material_mutation_host_advance_and_option_m
     force = reference.get_ext_forces().copy()
 
     # 1) Material mutation behind an active IncrementAssembly raises instead of reusing.
-    class ResidentCheck(IncrementAssembly):
-        def solve_trial(self, pb, limit, tolerance):
-            _, _, predictor = displacement_data(pb)
-            pull = pb.mesh.node_sets["right"][0]
-            scale = predictor[pull] / solution[pull]
-            self.force = scale * force
-            return scale * solution, 1
-
-        def internal_force(self):
-            return self.force
-
-        def accept(self, pb):
-            return {}
+    ResidentCheck = _tracked_resident_class(solution, force)
 
     def resident_factory(problem):
         solver = ResidentCheck(problem)
@@ -660,61 +619,29 @@ def test_cached_named_solver_detects_material_mutation_host_advance_and_option_m
     right = pb.mesh.node_sets["right"]
     pb.bc.remove(list(pb.bc.list_all())[-1])
     s1 = pb.bc.add("Dirichlet", right, "DispX", 0.5e-2)
-    pb.nlsolve(
-        t0=0.0, dt=0.5, tmax=0.5, update_dt=False, print_info=0, increment_solver="demo"
-    )
+    run_stage(pb, "demo", t0=0.0, tmax=0.5)
     pb.assembly.source.weakform.constitutivelaw.E = 2e3
     pb.bc.remove(s1)
     pb.bc.add("Dirichlet", right, "DispX", 1e-2)
     with pytest.raises(RuntimeError, match="configuration changed"):
-        pb.nlsolve(
-            t0=0.5,
-            dt=0.5,
-            tmax=1.0,
-            update_dt=False,
-            print_info=0,
-            increment_solver="demo",
-        )
+        run_stage(pb, "demo", t0=0.5)
     # Direct callable invocation must also be blocked after material mutation.
     with pytest.raises(RuntimeError, match="configuration changed"):
-        pb.nlsolve(
-            t0=0.5,
-            dt=0.5,
-            tmax=1.0,
-            update_dt=False,
-            print_info=0,
-            increment_solver=pb.assembly,
-        )
+        run_stage(pb, pb.assembly, t0=0.5)
 
     # 1a) In-place mesh coordinate and connectivity mutations are also caught.
     pb_mesh = plate()
     right_m = pb_mesh.mesh.node_sets["right"]
     pb_mesh.bc.remove(list(pb_mesh.bc.list_all())[-1])
     pb_mesh.bc.add("Dirichlet", right_m, "DispX", 0.5e-2)
-    pb_mesh.nlsolve(
-        t0=0.0, dt=0.5, tmax=0.5, update_dt=False, print_info=0, increment_solver="demo"
-    )
+    run_stage(pb_mesh, "demo", t0=0.0, tmax=0.5)
     pb_mesh.mesh.nodes[0, 0] += 0.1
     with pytest.raises(RuntimeError, match="configuration changed"):
-        pb_mesh.nlsolve(
-            t0=0.5,
-            dt=0.5,
-            tmax=1.0,
-            update_dt=False,
-            print_info=0,
-            increment_solver=pb_mesh.assembly,
-        )
+        run_stage(pb_mesh, pb_mesh.assembly, t0=0.5)
     pb_mesh.mesh.nodes[0, 0] -= 0.1
     pb_mesh.mesh.elements[0, [1, 2]] = pb_mesh.mesh.elements[0, [2, 1]]
     with pytest.raises(RuntimeError, match="configuration changed"):
-        pb_mesh.nlsolve(
-            t0=0.5,
-            dt=0.5,
-            tmax=1.0,
-            update_dt=False,
-            print_info=0,
-            increment_solver=pb_mesh.assembly,
-        )
+        run_stage(pb_mesh, pb_mesh.assembly, t0=0.5)
 
     # 1b) Mutating Simcoon integrator or umat behind an active IncrementAssembly is rejected.
     fd.ModelingSpace("2Dplane")
@@ -769,35 +696,14 @@ def test_cached_named_solver_detects_material_mutation_host_advance_and_option_m
         monkeypatch.setattr(
             "fedoo.problem.non_linear._load_solver", lambda *_: sim_factory
         )
-        pb_s.nlsolve(
-            t0=0.0,
-            dt=0.5,
-            tmax=0.5,
-            update_dt=False,
-            print_info=0,
-            increment_solver="sim_demo",
-        )
+        run_stage(pb_s, "sim_demo", t0=0.0, tmax=0.5)
         setattr(law, attr, value)
         pb_s.bc.remove(bc_s)
         pb_s.bc.add("Dirichlet", mesh_s.node_sets["right"], "DispX", 2e-5)
         with pytest.raises(RuntimeError, match="configuration changed"):
-            pb_s.nlsolve(
-                t0=0.5,
-                dt=0.5,
-                tmax=1.0,
-                update_dt=False,
-                print_info=0,
-                increment_solver="sim_demo",
-            )
+            run_stage(pb_s, "sim_demo", t0=0.5)
         with pytest.raises(RuntimeError, match="configuration changed"):
-            pb_s.nlsolve(
-                t0=0.5,
-                dt=0.5,
-                tmax=1.0,
-                update_dt=False,
-                print_info=0,
-                increment_solver=pb_s.assembly,
-            )
+            run_stage(pb_s, pb_s.assembly, t0=0.5)
 
     # 1c) validate_reuse() is also invoked on direct callable reuse of an active IncrementAssembly.
     reuse_checks = []
@@ -812,25 +718,11 @@ def test_cached_named_solver_detects_material_mutation_host_advance_and_option_m
     bc_v = pb_val.bc.add("Dirichlet", right_v, "DispX", 0.5e-2)
     val_asm = ValidatedResident(pb_val)
     pb_val.change_assembly(val_asm, update=False)
-    pb_val.nlsolve(
-        t0=0.0,
-        dt=0.5,
-        tmax=0.5,
-        update_dt=False,
-        print_info=0,
-        increment_solver=val_asm,
-    )
+    run_stage(pb_val, val_asm, t0=0.0, tmax=0.5)
     assert reuse_checks == []
     pb_val.bc.remove(bc_v)
     pb_val.bc.add("Dirichlet", right_v, "DispX", 1e-2)
-    pb_val.nlsolve(
-        t0=0.5,
-        dt=0.5,
-        tmax=1.0,
-        update_dt=False,
-        print_info=0,
-        increment_solver=val_asm,
-    )
+    run_stage(pb_val, val_asm, t0=0.5)
     assert reuse_checks == [0.5]
 
     # 2) Intervening host solve or nested option mutation invalidates a cached non-resident solver.
@@ -845,38 +737,14 @@ def test_cached_named_solver_detects_material_mutation_host_advance_and_option_m
     )
     pb2 = plate()
     opts = {"cfg": {"dtype": "fp32"}}
-    pb2.nlsolve(
-        t0=0.0,
-        dt=0.5,
-        tmax=0.5,
-        update_dt=False,
-        print_info=0,
-        increment_solver="demo",
-        increment_solver_options=opts,
-    )
+    run_stage(pb2, "demo", t0=0.0, tmax=0.5, increment_solver_options=opts)
     opts["cfg"]["dtype"] = "fp64"
-    pb2.nlsolve(
-        t0=0.5,
-        dt=0.5,
-        tmax=1.0,
-        update_dt=False,
-        print_info=0,
-        increment_solver="demo",
-        increment_solver_options=opts,
-    )
+    run_stage(pb2, "demo", t0=0.5, increment_solver_options=opts)
     assert seen_opts == ["fp32", "fp64"]
 
     # Intervening host stage clears the cached named solver.
-    pb2.nlsolve(t0=1.0, dt=0.5, tmax=1.5, update_dt=False, print_info=0)
-    pb2.nlsolve(
-        t0=1.5,
-        dt=0.5,
-        tmax=2.0,
-        update_dt=False,
-        print_info=0,
-        increment_solver="demo",
-        increment_solver_options=opts,
-    )
+    run_stage(pb2, t0=1.0, tmax=1.5)
+    run_stage(pb2, "demo", t0=1.5, tmax=2.0, increment_solver_options=opts)
     assert seen_opts == ["fp32", "fp64", "fp64"]
 
 
@@ -887,24 +755,7 @@ def test_resident_pre_first_solve_callback_reattach_wrapper_and_elastoplasticity
     solution = solve(ref)
     force = ref.get_ext_forces().copy()
 
-    class FixedResident(IncrementAssembly):
-        def __init__(self, pb):
-            super().__init__(pb)
-            self.commits = 0
-
-        def solve_trial(self, pb, limit, tolerance):
-            _, _, predictor = displacement_data(pb)
-            pull = pb.mesh.node_sets["right"][0]
-            scale = predictor[pull] / solution[pull]
-            self.force = scale * force
-            return scale * solution, 1
-
-        def internal_force(self):
-            return self.force
-
-        def accept(self, pb):
-            self.commits += 1
-            return {}
+    FixedResident = _tracked_resident_class(solution, force)
 
     # 1) Mutating E after installation but BEFORE the first solve is rejected.
     pb1 = plate()
@@ -912,9 +763,7 @@ def test_resident_pre_first_solve_callback_reattach_wrapper_and_elastoplasticity
     pb1.change_assembly(res1, update=False)
     res1.source.weakform.constitutivelaw.E *= 2.0
     with pytest.raises(RuntimeError, match="configuration changed"):
-        pb1.nlsolve(
-            dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res1
-        )
+        run_stage(pb1, res1)
     assert res1.commits == 0
 
     # 2) Mutating E or mesh inside a callback during a stage is rejected before next trial.
@@ -927,14 +776,8 @@ def test_resident_pre_first_solve_callback_reattach_wrapper_and_elastoplasticity
             res2.source.weakform.constitutivelaw.E *= 2.0
 
     with pytest.raises(RuntimeError, match="configuration changed"):
-        pb2.nlsolve(
-            dt=0.5,
-            tmax=1.0,
-            update_dt=False,
-            print_info=0,
-            callback=mutate_in_callback,
-            exec_callback_at_each_iter=True,
-            increment_solver=res2,
+        run_stage(
+            pb2, res2, callback=mutate_in_callback, exec_callback_at_each_iter=True
         )
     assert res2.commits == 1
 
@@ -947,9 +790,7 @@ def test_resident_pre_first_solve_callback_reattach_wrapper_and_elastoplasticity
     orig3.weakform.constitutivelaw.E *= 2.0
     pb3.change_assembly(res3, update=False)
     with pytest.raises(RuntimeError, match="configuration changed"):
-        pb3.nlsolve(
-            dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res3
-        )
+        run_stage(pb3, res3)
 
     # 4) Wrapping an active IncrementAssembly (e.g. functools.partial) still
     # enforces commit() and rollback() on the resident assembly independently.
@@ -957,7 +798,6 @@ def test_resident_pre_first_solve_callback_reattach_wrapper_and_elastoplasticity
         def __init__(self, pb):
             super().__init__(pb)
             self.rejected = False
-            self.rollbacks = 0
 
         def solve_trial(self, pb, limit, tolerance):
             if not self.rejected:
@@ -965,20 +805,10 @@ def test_resident_pre_first_solve_callback_reattach_wrapper_and_elastoplasticity
                 return None, limit
             return super().solve_trial(pb, limit, tolerance)
 
-        def rollback(self, pb):
-            self.rollbacks += 1
-            super().rollback(pb)
-
     pb4 = plate()
     res4 = RejectOnceResident(pb4)
     pb4.change_assembly(res4, update=False)
-    pb4.nlsolve(
-        dt=0.5,
-        tmax=1.0,
-        update_dt=True,
-        print_info=0,
-        increment_solver=functools.partial(res4),
-    )
+    run_stage(pb4, functools.partial(res4), update_dt=True)
     assert res4.rollbacks == 1
     assert res4.commits >= 2
     assert not res4.pending
@@ -1001,9 +831,7 @@ def test_resident_pre_first_solve_callback_reattach_wrapper_and_elastoplasticity
     ep.set_hardening_function("power", h=1000.0, beta=1.0)
     assert pb_ep._model_fingerprint() != fp_before
     with pytest.raises(RuntimeError, match="configuration changed"):
-        pb_ep.nlsolve(
-            dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res_ep
-        )
+        run_stage(pb_ep, res_ep)
 
 
 def test_tiny_prescribed_displacement_cannot_be_bypassed_by_zeros():
@@ -1033,23 +861,17 @@ def test_tiny_prescribed_displacement_cannot_be_bypassed_by_zeros():
 
     # Zero displacement against prescribed 1e-15 must fail the constraint check.
     with pytest.raises(ValueError, match="violates constraints"):
-        pb.nlsolve(
-            dt=1.0,
-            tmax=1.0,
-            update_dt=False,
-            print_info=0,
-            increment_solver=lambda p, m, t: (np.zeros(p.n_dof), 1),
-        )
+        run_stage(pb, lambda p, m, t: (np.zeros(p.n_dof), 1), dt=1.0)
 
     # Exact tiny displacement passes both constraint and force checks.
-    pb.nlsolve(
-        dt=1.0,
-        tmax=1.0,
-        update_dt=False,
-        print_info=0,
-        increment_solver=lambda p, m, t: (exact, 1),
-    )
+    run_stage(pb, lambda p, m, t: (exact, 1), dt=1.0)
     np.testing.assert_allclose(pb.get_dof_solution(), exact, rtol=1e-14, atol=0.0)
+
+
+def _plate_resident_class():
+    reference = plate()
+    solution = solve(reference)
+    return _tracked_resident_class(solution, reference.get_ext_forces().copy())
 
 
 def _tracked_resident_class(solution, force):
@@ -1087,11 +909,8 @@ def _tracked_resident_class(solution, force):
     return TrackedResident
 
 
-def test_resident_wrapper_custom_hooks_and_tampered_displacement_rejected():
-    ref = plate()
-    solution = solve(ref)
-    force = ref.get_ext_forces().copy()
-    TrackedResident = _tracked_resident_class(solution, force)
+def test_resident_wrapper_custom_hooks_rejected():
+    TrackedResident = _plate_resident_class()
 
     pb_w = plate()
     res_w = TrackedResident(pb_w)
@@ -1105,33 +924,25 @@ def test_resident_wrapper_custom_hooks_and_tampered_displacement_rejected():
             res_w.rollback(p)
 
     with pytest.raises(TypeError, match="separate commit or rollback"):
-        pb_w.nlsolve(
-            dt=0.5,
-            tmax=1.0,
-            update_dt=False,
-            print_info=0,
-            increment_solver=CustomHookWrapper(),
-        )
+        run_stage(pb_w, CustomHookWrapper())
     assert res_w.commits == 0 and res_w.rollbacks == 0
 
+
+@pytest.mark.parametrize("in_place", [True, False])
+def test_resident_wrapper_tampered_displacement_rejected(in_place):
+    TrackedResident = _plate_resident_class()
     pb_t = plate()
     res_t = TrackedResident(pb_t)
     pb_t.change_assembly(res_t, update=False)
 
     def tamper_free(p, limit, tol):
         disp, count = res_t(p, limit, tol)
-        tampered = disp.copy()
+        tampered = disp if in_place else disp.copy()
         tampered[p._dof_free] += 1.0
         return tampered, count
 
     with pytest.raises(ValueError, match="does not match"):
-        pb_t.nlsolve(
-            dt=0.5,
-            tmax=1.0,
-            update_dt=False,
-            print_info=0,
-            increment_solver=tamper_free,
-        )
+        run_stage(pb_t, tamper_free)
     assert res_t.commits == 0 and not res_t.pending
 
 
@@ -1143,18 +954,13 @@ def test_resident_commit_override_is_rejected():
                 super().commit(pb)
                 raise RuntimeError("late failure")
 
-    ref = plate()
-    solution = solve(ref)
-    force = ref.get_ext_forces().copy()
-    TrackedResident = _tracked_resident_class(solution, force)
+    TrackedResident = _plate_resident_class()
     pb = plate()
     res = TrackedResident(pb)
     pb.change_assembly(res, update=False)
     res.commit = lambda p: None
     with pytest.raises(TypeError, match="override accept"):
-        pb.nlsolve(
-            dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res
-        )
+        run_stage(pb, res)
 
 
 def test_named_partial_factory_runs_validate_reuse_and_blocks_post_reset_reattach(
@@ -1162,10 +968,7 @@ def test_named_partial_factory_runs_validate_reuse_and_blocks_post_reset_reattac
 ):
     import functools
 
-    ref = plate()
-    solution = solve(ref)
-    force = ref.get_ext_forces().copy()
-    TrackedResident = _tracked_resident_class(solution, force)
+    TrackedResident = _plate_resident_class()
 
     created_res = []
 
@@ -1182,40 +985,22 @@ def test_named_partial_factory_runs_validate_reuse_and_blocks_post_reset_reattac
     right_n = pb_n.mesh.node_sets["right"]
     pb_n.bc.remove(list(pb_n.bc.list_all())[-1])
     bc_n = pb_n.bc.add("Dirichlet", right_n, "DispX", 0.5e-2)
-    pb_n.nlsolve(
-        t0=0.0, dt=0.5, tmax=0.5, update_dt=False, print_info=0, increment_solver="demo"
-    )
+    run_stage(pb_n, "demo", t0=0.0, tmax=0.5)
     assert created_res[0].commits == 1 and created_res[0].reuse_calls == 0
     pb_n.bc.remove(bc_n)
     pb_n.bc.add("Dirichlet", right_n, "DispX", 1e-2)
     with pytest.raises(RuntimeError, match="reuse forbidden"):
-        pb_n.nlsolve(
-            t0=0.5,
-            dt=0.5,
-            tmax=1.0,
-            update_dt=False,
-            print_info=0,
-            increment_solver="demo",
-        )
+        run_stage(pb_n, "demo", t0=0.5)
     assert created_res[0].reuse_calls == 1
 
     pb_r = plate()
     res_r = TrackedResident(pb_r)
     pb_r.change_assembly(res_r, update=False)
-    pb_r.nlsolve(
-        t0=0.0, dt=0.5, tmax=0.5, update_dt=False, print_info=0, increment_solver=res_r
-    )
+    run_stage(pb_r, res_r, t0=0.0, tmax=0.5)
     pb_r.reset()
     pb_r.change_assembly(res_r, update=False)
     with pytest.raises(RuntimeError, match="after problem.reset"):
-        pb_r.nlsolve(
-            t0=0.0,
-            dt=0.5,
-            tmax=0.5,
-            update_dt=False,
-            print_info=0,
-            increment_solver=res_r,
-        )
+        run_stage(pb_r, res_r, t0=0.0, tmax=0.5)
 
 
 def test_total_lagrangian_simcoon_models_initialize_cleanly():
@@ -1245,7 +1030,7 @@ def test_total_lagrangian_simcoon_models_initialize_cleanly():
             ref_tl.bc.add("Dirichlet", mesh_tl.node_sets["right"], "DispX", 1e-4)
             ref_tl.set_solver("direct_scipy")
             ref_tl.set_nr_criterion("Force")
-            ref_tl.nlsolve(dt=1.0, tmax=1.0, update_dt=False, print_info=0)
+            run_stage(ref_tl, dt=1.0)
             sol_tl = ref_tl.get_dof_solution().copy()
             f_tl = ref_tl.get_ext_forces().copy()
 
@@ -1268,21 +1053,12 @@ def test_total_lagrangian_simcoon_models_initialize_cleanly():
 
             res_tl = TLResident(pb_tl)
             pb_tl.change_assembly(res_tl, update=False)
-            pb_tl.nlsolve(
-                dt=1.0,
-                tmax=1.0,
-                update_dt=False,
-                print_info=0,
-                increment_solver=res_tl,
-            )
+            run_stage(pb_tl, res_tl, dt=1.0)
             np.testing.assert_allclose(pb_tl.get_dof_solution(), sol_tl, atol=1e-12)
 
 
 def test_mutable_bound_method_and_closure_hardening_detected():
-    ref = plate()
-    solution = solve(ref)
-    force = ref.get_ext_forces().copy()
-    TrackedResident = _tracked_resident_class(solution, force)
+    TrackedResident = _plate_resident_class()
 
     # Bound method capturing BOTH an outer closure variable AND mutable self.modulus.
     def make_hardening_class(scale):
@@ -1315,9 +1091,7 @@ def test_mutable_bound_method_and_closure_hardening_detected():
     pb_bm.change_assembly(res_bm, update=False)
     hard.modulus = 1000.0
     with pytest.raises(RuntimeError, match="opaque|cannot be verified"):
-        pb_bm.nlsolve(
-            dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res_bm
-        )
+        run_stage(pb_bm, res_bm)
 
 
 def test_overflowing_displacement_increment_is_rejected():
@@ -1346,9 +1120,7 @@ def test_overflowing_displacement_increment_is_rejected():
     res = HugeSwingResident(pb)
     pb.change_assembly(res, update=False)
     with pytest.raises(ValueError, match="overflowed"):
-        pb.nlsolve(
-            dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res
-        )
+        run_stage(pb, res)
 
 
 def test_host_only_solve_and_fingerprint_handle_structured_and_longdouble_scalars():
@@ -1358,7 +1130,7 @@ def test_host_only_solve_and_fingerprint_handle_structured_and_longdouble_scalar
     law.E = np.longdouble(1e3)
     law.extra_c = np.clongdouble(1.0 + 2.0j)
     law.meta = np.array((1, [2.0, 3.0], np.longdouble(4.5)), dtype=struct_dt)[()]
-    pb_host.nlsolve(dt=0.5, tmax=1.0, update_dt=False, print_info=0)
+    run_stage(pb_host)
     fp1 = pb_host._model_fingerprint()
     law.E = np.longdouble(2e3)
     fp2 = pb_host._model_fingerprint()
@@ -1390,9 +1162,7 @@ def test_initial_statev_after_resident_install_is_rejected():
     pb.change_assembly(res, update=False)
     law.set_initial_statev(asm, "P", 0.125)
     with pytest.raises(RuntimeError, match="configuration changed|Initial material"):
-        pb.nlsolve(
-            dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res
-        )
+        run_stage(pb, res)
 
     # Direct pre-initialization sv mutation without _initial_statev_components is also caught.
     pb2 = plate()
@@ -1400,16 +1170,11 @@ def test_initial_statev_after_resident_install_is_rejected():
     pb2.change_assembly(res2, update=False)
     pb2.assembly.source.sv["Stress"] = np.ones((6, pb2.assembly.source.n_gauss_points))
     with pytest.raises(RuntimeError, match="Initial material"):
-        pb2.nlsolve(
-            dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res2
-        )
+        run_stage(pb2, res2)
 
 
 def test_mutable_function_defaults_and_private_slots_detected():
-    ref = plate()
-    solution = solve(ref)
-    force = ref.get_ext_forces().copy()
-    TrackedResident = _tracked_resident_class(solution, force)
+    TrackedResident = _plate_resident_class()
 
     # 1) Mutable positional default argument on hardening function.
     state = [100.0]
@@ -1436,9 +1201,7 @@ def test_mutable_function_defaults_and_private_slots_detected():
     pb1.change_assembly(res1, update=False)
     state[0] = 1000.0
     with pytest.raises(RuntimeError, match="opaque|cannot be verified"):
-        pb1.nlsolve(
-            dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res1
-        )
+        run_stage(pb1, res1)
 
     # 2) Name-mangled private __slots__ on bound-method hardening object without
     # configuration_fingerprint() is rejected as opaque.
@@ -1475,9 +1238,7 @@ def test_mutable_function_defaults_and_private_slots_detected():
     pb2.change_assembly(res2, update=False)
     slotted.set_modulus(1000.0)
     with pytest.raises(RuntimeError, match="opaque|cannot be verified"):
-        pb2.nlsolve(
-            dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res2
-        )
+        run_stage(pb2, res2)
 
 
 def test_masked_trial_internal_forces_and_displacement_are_rejected():
@@ -1505,22 +1266,14 @@ def test_masked_trial_internal_forces_and_displacement_are_rejected():
     res = MaskedForceResident(pb)
     pb.change_assembly(res, update=False)
     with pytest.raises(ValueError, match="masked"):
-        pb.nlsolve(
-            dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res
-        )
+        run_stage(pb, res)
     assert not res.pending
 
     # Masked trial displacement is also rejected.
     pb2 = plate()
     masked_u = np.ma.MaskedArray(solution.copy(), mask=np.zeros(pb2.n_dof, dtype=bool))
     with pytest.raises(ValueError, match="masked"):
-        pb2.nlsolve(
-            dt=1.0,
-            tmax=1.0,
-            update_dt=False,
-            print_info=0,
-            increment_solver=lambda p, m, t: (masked_u, 1),
-        )
+        run_stage(pb2, lambda p, m, t: (masked_u, 1), dt=1.0)
 
 
 _GLOBAL_HARDENING_MODULUS = 100.0
@@ -1537,10 +1290,7 @@ def _global_dhardening(p):
 def test_slotted_constitutive_law_and_module_global_hardening_detected():
     global _GLOBAL_HARDENING_MODULUS
 
-    ref = plate()
-    solution = solve(ref)
-    force = ref.get_ext_forces().copy()
-    TrackedResident = _tracked_resident_class(solution, force)
+    TrackedResident = _plate_resident_class()
 
     # 1) Slotted ConstitutiveLaw subclass catches slot and class-attribute mutations.
     class SlottedElastic(fd.constitutivelaw.ElasticIsotrop):
@@ -1567,16 +1317,12 @@ def test_slotted_constitutive_law_and_module_global_hardening_detected():
     pb_s.change_assembly(res_s, update=False)
     law_s._slotted_E = 2e3
     with pytest.raises(RuntimeError, match="configuration changed"):
-        pb_s.nlsolve(
-            dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res_s
-        )
+        run_stage(pb_s, res_s)
     law_s._slotted_E = 1e3
     SlottedElastic.SCALE = 2.0
     try:
         with pytest.raises(RuntimeError, match="configuration changed"):
-            pb_s.nlsolve(
-                dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res_s
-            )
+            run_stage(pb_s, res_s)
     finally:
         SlottedElastic.SCALE = 1.0
 
@@ -1601,9 +1347,7 @@ def test_slotted_constitutive_law_and_module_global_hardening_detected():
         pb_g.change_assembly(res_g, update=False)
         _GLOBAL_HARDENING_MODULUS = 1000.0
         with pytest.raises(RuntimeError, match="opaque|cannot be verified"):
-            pb_g.nlsolve(
-                dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res_g
-            )
+            run_stage(pb_g, res_g)
     finally:
         _GLOBAL_HARDENING_MODULUS = 100.0
 
@@ -1634,7 +1378,7 @@ def test_opaque_module_hardening_rejected_and_configuration_fingerprint_opt_in(
     pb_ref.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
     pb_ref.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 1e-2)
     pb_ref.set_nr_criterion("Force")
-    pb_ref.nlsolve(t0=0.0, dt=0.5, tmax=0.5, update_dt=False, print_info=0)
+    run_stage(pb_ref, t0=0.0, tmax=0.5)
     sol = pb_ref.get_dof_solution().copy()
     force = pb_ref.get_ext_forces().copy()
 
@@ -1663,18 +1407,11 @@ def test_opaque_module_hardening_rejected_and_configuration_fingerprint_opt_in(
     res_opaque = ReplayResident(pb_opaque)
     pb_opaque.change_assembly(res_opaque, update=False)
     with pytest.raises(RuntimeError, match="opaque|cannot be verified"):
-        pb_opaque.nlsolve(
-            t0=0.0,
-            dt=0.5,
-            tmax=0.5,
-            update_dt=False,
-            print_info=0,
-            increment_solver=res_opaque,
-        )
+        run_stage(pb_opaque, res_opaque, t0=0.0, tmax=0.5)
 
     # 2) Named non-resident solver is NOT silently cached across stages when an
     # opaque dependency is present (factory is re-invoked on stage 2).
-    pb_ref.nlsolve(t0=0.5, dt=0.5, tmax=1.0, update_dt=False, print_info=0)
+    run_stage(pb_ref, t0=0.5)
     sol2 = pb_ref.get_dof_solution().copy()
     factory_calls = []
 
@@ -1696,22 +1433,8 @@ def test_opaque_module_hardening_rejected_and_configuration_fingerprint_opt_in(
     pb_named.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
     pb_named.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 1e-2)
     pb_named.set_nr_criterion("Force")
-    pb_named.nlsolve(
-        t0=0.0,
-        dt=0.5,
-        tmax=0.5,
-        update_dt=False,
-        print_info=0,
-        increment_solver="opaque_test",
-    )
-    pb_named.nlsolve(
-        t0=0.5,
-        dt=0.5,
-        tmax=1.0,
-        update_dt=False,
-        print_info=0,
-        increment_solver="opaque_test",
-    )
+    run_stage(pb_named, "opaque_test", t0=0.0, tmax=0.5)
+    run_stage(pb_named, "opaque_test", t0=0.5)
     assert len(factory_calls) == 2
 
     # 3) With explicit configuration_fingerprint(), unchanged reuse works and
@@ -1744,19 +1467,10 @@ def test_opaque_module_hardening_rejected_and_configuration_fingerprint_opt_in(
     pb_fp.set_nr_criterion("Force")
     res_fp = ReplayResident(pb_fp)
     pb_fp.change_assembly(res_fp, update=False)
-    pb_fp.nlsolve(
-        t0=0.0, dt=0.5, tmax=0.5, update_dt=False, print_info=0, increment_solver=res_fp
-    )
+    run_stage(pb_fp, res_fp, t0=0.0, tmax=0.5)
     cfg.H = 1000.0
     with pytest.raises(RuntimeError, match="configuration changed"):
-        pb_fp.nlsolve(
-            t0=0.5,
-            dt=0.5,
-            tmax=1.0,
-            update_dt=False,
-            print_info=0,
-            increment_solver=res_fp,
-        )
+        run_stage(pb_fp, res_fp, t0=0.5)
 
 
 def test_external_solver_rejects_invalid_norm_type():
@@ -1767,76 +1481,78 @@ def test_external_solver_rejects_invalid_norm_type():
         pb = plate()
         pb.nr_parameters["norm_type"] = bad_norm
         with pytest.raises(ValueError, match="norm order"):
-            pb.nlsolve(
-                dt=0.5,
-                tmax=1.0,
-                update_dt=False,
-                print_info=0,
-                increment_solver=lambda p, m, t: (np.full(p.n_dof, 1000.0), 1),
-            )
+            run_stage(pb, lambda p, m, t: (np.full(p.n_dof, 1000.0), 1))
 
     for good_norm in (None, 1, 2, np.inf):
         pb = plate()
         pb.nr_parameters["norm_type"] = good_norm
-        pb.nlsolve(
-            dt=1.0,
-            tmax=1.0,
-            update_dt=False,
-            print_info=0,
-            increment_solver=lambda p, m, t: (exact, 1),
-        )
+        run_stage(pb, lambda p, m, t: (exact, 1), dt=1.0)
         np.testing.assert_allclose(pb.get_dof_solution(), exact, atol=1e-12)
+
+
+def _loaded_plate(mesh, law, displacement):
+    assembly = fd.Assembly.create(fd.weakform.StressEquilibrium(law), mesh, n_elm_gp=1)
+    problem = fd.problem.NonLinear(assembly)
+    problem.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
+    problem.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", displacement)
+    problem.set_nr_criterion("Force")
+    return problem
+
+
+class ReplayStages(IncrementAssembly):
+    """Replay a host solve to test stage reuse independently of the plugin."""
+
+    def __init__(self, problem, stages):
+        super().__init__(problem)
+        self.stages = iter(stages)
+
+    def solve_trial(self, pb, limit, tolerance):
+        solution, self.force = next(self.stages)
+        return solution, 1
+
+    def internal_force(self):
+        return self.force
+
+    def accept(self, pb):
+        return {}
+
+
+def _reference_stages(mesh, law, displacement):
+    reference = _loaded_plate(mesh, law, displacement)
+    reference.set_solver("direct_scipy")
+    stages = []
+    for start in (0.0, 0.5):
+        run_stage(reference, t0=start, tmax=start + 0.5)
+        stages.append(
+            (reference.get_dof_solution().copy(), reference.get_ext_forces().copy())
+        )
+    return stages
+
+
+def _replay_problem(mesh, law, stages, displacement=1e-4):
+    problem = _loaded_plate(mesh, law, displacement)
+    problem.change_assembly(ReplayStages(problem, stages), update=False)
+    return problem
+
+
+def _check_stages(problem, stages):
+    for start, (solution, _) in zip((0.0, 0.5), stages, strict=True):
+        run_stage(problem, problem.assembly, t0=start, tmax=start + 0.5)
+        np.testing.assert_allclose(problem.get_dof_solution(), solution, atol=1e-12)
 
 
 def _two_stage_eliso_reference():
     fd.ModelingSpace("2Dplane")
     mesh = fd.mesh.rectangle_mesh(3, 3, elm_type="tri3")
     props = np.array([210000.0, 0.3, 0.0])
-
-    pb_ref = fd.problem.NonLinear(
-        fd.Assembly.create(
-            fd.weakform.StressEquilibrium(fd.constitutivelaw.Simcoon("ELISO", props)),
-            mesh,
-            n_elm_gp=1,
-        )
-    )
-    pb_ref.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
-    pb_ref.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 1e-4)
-    pb_ref.set_solver("direct_scipy")
-    pb_ref.set_nr_criterion("Force")
-    pb_ref.nlsolve(t0=0.0, dt=0.5, tmax=0.5, update_dt=False, print_info=0)
-    sol1 = pb_ref.get_dof_solution().copy()
-    f1 = pb_ref.get_ext_forces().copy()
-    pb_ref.nlsolve(t0=0.5, dt=0.5, tmax=1.0, update_dt=False, print_info=0)
-    sol2 = pb_ref.get_dof_solution().copy()
-    f2 = pb_ref.get_ext_forces().copy()
-
-    class TwoStageResident(IncrementAssembly):
-        def __init__(self, pb):
-            super().__init__(pb)
-            self.stage = 0
-
-        def solve_trial(self, pb, limit, tolerance):
-            self.stage += 1
-            if self.stage == 1:
-                self.force = f1
-                return sol1, 1
-            self.force = f2
-            return sol2, 1
-
-        def internal_force(self):
-            return self.force
-
-        def accept(self, pb):
-            return {}
-
-    return mesh, props, sol2, TwoStageResident
+    law = fd.constitutivelaw.Simcoon("ELISO", props)
+    return mesh, props, _reference_stages(mesh, law, 1e-4)
 
 
 def test_native_simcoon_and_modular_pass_resident_install_and_reuse():
     import simcoon
 
-    mesh, props, sol2, TwoStageResident = _two_stage_eliso_reference()
+    mesh, props, stages = _two_stage_eliso_reference()
 
     # Built-in ELISO and modular MODUL laws succeed across two resident stages
     # under both stock Simcoon 2.7.1 and forked Simcoon.
@@ -1851,64 +1567,19 @@ def test_native_simcoon_and_modular_pass_resident_install_and_reuse():
         ),
     ]
     for law in laws:
-        pb = fd.problem.NonLinear(
-            fd.Assembly.create(fd.weakform.StressEquilibrium(law), mesh, n_elm_gp=1)
-        )
-        pb.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
-        pb.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 1e-4)
-        pb.set_nr_criterion("Force")
-        res = TwoStageResident(pb)
-        pb.change_assembly(res, update=False)
-        pb.nlsolve(
-            t0=0.0,
-            dt=0.5,
-            tmax=0.5,
-            update_dt=False,
-            print_info=0,
-            increment_solver=res,
-        )
-        pb.nlsolve(
-            t0=0.5,
-            dt=0.5,
-            tmax=1.0,
-            update_dt=False,
-            print_info=0,
-            increment_solver=res,
-        )
-        np.testing.assert_allclose(pb.get_dof_solution(), sol2, atol=1e-12)
+        _check_stages(_replay_problem(mesh, law, stages), stages)
 
     # Mutating a modular material's elasticity configuration between stages is detected.
     mod_law = fd.constitutivelaw.Simcoon.from_modular(
         simcoon.modular.elastic_model(210000.0, 0.3)
     )
-    pb_mod = fd.problem.NonLinear(
-        fd.Assembly.create(fd.weakform.StressEquilibrium(mod_law), mesh, n_elm_gp=1)
-    )
-    pb_mod.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
-    pb_mod.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 1e-4)
-    pb_mod.set_nr_criterion("Force")
-    res_mod = TwoStageResident(pb_mod)
-    pb_mod.change_assembly(res_mod, update=False)
-    pb_mod.nlsolve(
-        t0=0.0,
-        dt=0.5,
-        tmax=0.5,
-        update_dt=False,
-        print_info=0,
-        increment_solver=res_mod,
-    )
+    pb_mod = _replay_problem(mesh, mod_law, stages)
+    run_stage(pb_mod, pb_mod.assembly, t0=0.0, tmax=0.5)
     mod_law.modular_material._elasticity = simcoon.modular.IsotropicElasticity(
         420000.0, 0.3
     )
     with pytest.raises(RuntimeError, match="configuration changed"):
-        pb_mod.nlsolve(
-            t0=0.5,
-            dt=0.5,
-            tmax=1.0,
-            update_dt=False,
-            print_info=0,
-            increment_solver=res_mod,
-        )
+        run_stage(pb_mod, pb_mod.assembly, t0=0.5)
 
 
 def test_simcoon_metadata_providers_pass_resident_install_and_reuse():
@@ -1917,7 +1588,7 @@ def test_simcoon_metadata_providers_pass_resident_install_and_reuse():
     if not hasattr(simcoon, "UmatBackendInfo"):
         pytest.skip("Requires Simcoon UmatBackendInfo metadata API")
 
-    mesh, props, sol2, TwoStageResident = _two_stage_eliso_reference()
+    mesh, props, stages = _two_stage_eliso_reference()
 
     def make_provider(meta):
         def provider(*args, **kwargs):
@@ -1952,31 +1623,7 @@ def test_simcoon_metadata_providers_pass_resident_install_and_reuse():
                 simcoon.modular.elastic_model(210000.0, 0.3), umat=prov
             ),
         ):
-            pb = fd.problem.NonLinear(
-                fd.Assembly.create(fd.weakform.StressEquilibrium(law), mesh, n_elm_gp=1)
-            )
-            pb.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
-            pb.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 1e-4)
-            pb.set_nr_criterion("Force")
-            res = TwoStageResident(pb)
-            pb.change_assembly(res, update=False)
-            pb.nlsolve(
-                t0=0.0,
-                dt=0.5,
-                tmax=0.5,
-                update_dt=False,
-                print_info=0,
-                increment_solver=res,
-            )
-            pb.nlsolve(
-                t0=0.5,
-                dt=0.5,
-                tmax=1.0,
-                update_dt=False,
-                print_info=0,
-                increment_solver=res,
-            )
-            np.testing.assert_allclose(pb.get_dof_solution(), sol2, atol=1e-12)
+            _check_stages(_replay_problem(mesh, law, stages), stages)
 
     # Provider that does not declare ELISO or MODUL in standard_umats is rejected as opaque.
     for law_bad in (
@@ -1985,23 +1632,9 @@ def test_simcoon_metadata_providers_pass_resident_install_and_reuse():
             simcoon.modular.elastic_model(210000.0, 0.3), umat=wrong_law_provider
         ),
     ):
-        pb_bad = fd.problem.NonLinear(
-            fd.Assembly.create(fd.weakform.StressEquilibrium(law_bad), mesh, n_elm_gp=1)
-        )
-        pb_bad.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
-        pb_bad.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 1e-4)
-        pb_bad.set_nr_criterion("Force")
-        res_bad = TwoStageResident(pb_bad)
-        pb_bad.change_assembly(res_bad, update=False)
+        pb_bad = _replay_problem(mesh, law_bad, stages)
         with pytest.raises(RuntimeError, match="opaque|cannot be verified"):
-            pb_bad.nlsolve(
-                t0=0.0,
-                dt=0.5,
-                tmax=0.5,
-                update_dt=False,
-                print_info=0,
-                increment_solver=res_bad,
-            )
+            run_stage(pb_bad, pb_bad.assembly, t0=0.0, tmax=0.5)
 
 
 def test_class_level_callable_and_callable_dict_subclass_are_rejected(monkeypatch):
@@ -2037,9 +1670,7 @@ def test_class_level_callable_and_callable_dict_subclass_are_rejected(monkeypatc
     pb_cls.change_assembly(res_cls, update=False)
     ClassCallableElastic.scale_fn.scale = 10.0
     with pytest.raises(RuntimeError, match="opaque|cannot be verified"):
-        pb_cls.nlsolve(
-            dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res_cls
-        )
+        run_stage(pb_cls, res_cls)
 
     # Named non-resident factory is also NOT cached when class-level callable is present.
     calls = []
@@ -2061,22 +1692,8 @@ def test_class_level_callable_and_callable_dict_subclass_are_rejected(monkeypatc
     pb_named.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
     pb_named.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 1e-2)
     pb_named.set_nr_criterion("Force")
-    pb_named.nlsolve(
-        t0=0.0,
-        dt=0.5,
-        tmax=0.5,
-        update_dt=False,
-        print_info=0,
-        increment_solver="cls_test",
-    )
-    pb_named.nlsolve(
-        t0=0.5,
-        dt=0.5,
-        tmax=1.0,
-        update_dt=False,
-        print_info=0,
-        increment_solver="cls_test",
-    )
+    run_stage(pb_named, "cls_test", t0=0.0, tmax=0.5)
+    run_stage(pb_named, "cls_test", t0=0.5)
     assert len(calls) == 2
 
     # 2) Callable dict subclass used as hardening function is rejected as opaque.
@@ -2113,9 +1730,7 @@ def test_class_level_callable_and_callable_dict_subclass_are_rejected(monkeypatc
     h_dict.modulus = 1000.0
     dh_dict.modulus = 1000.0
     with pytest.raises(RuntimeError, match="opaque|cannot be verified"):
-        pb_dict.nlsolve(
-            dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res_dict
-        )
+        run_stage(pb_dict, res_dict)
 
     # 3) Callable dict subclass passed in increment_solver_options is NOT cached
     # unless it provides configuration_fingerprint().
@@ -2130,22 +1745,17 @@ def test_class_level_callable_and_callable_dict_subclass_are_rejected(monkeypatc
         "fedoo.problem.non_linear._load_solver", lambda group, name: opt_factory
     )
     pb_opt = plate()
-    pb_opt.nlsolve(
+    run_stage(
+        pb_opt,
+        "opt_test",
         t0=0.0,
-        dt=0.5,
         tmax=0.5,
-        update_dt=False,
-        print_info=0,
-        increment_solver="opt_test",
         increment_solver_options={"cfg": CallableDictHardening(1)},
     )
-    pb_opt.nlsolve(
+    run_stage(
+        pb_opt,
+        "opt_test",
         t0=0.5,
-        dt=0.5,
-        tmax=1.0,
-        update_dt=False,
-        print_info=0,
-        increment_solver="opt_test",
         increment_solver_options={"cfg": CallableDictHardening(2)},
     )
     assert seen_settings == [1, 2]
@@ -2169,31 +1779,26 @@ def test_class_level_callable_and_callable_dict_subclass_are_rejected(monkeypatc
         "fedoo.problem.non_linear._load_solver", lambda group, name: fp_opt_factory
     )
     pb_opt_fp = plate()
-    pb_opt_fp.nlsolve(
+    run_stage(
+        pb_opt_fp,
+        "opt_fp_test",
         t0=0.0,
         dt=0.25,
         tmax=0.25,
-        update_dt=False,
-        print_info=0,
-        increment_solver="opt_fp_test",
         increment_solver_options={"cfg": FingerprintedDictOption(1)},
     )
-    pb_opt_fp.nlsolve(
+    run_stage(
+        pb_opt_fp,
+        "opt_fp_test",
         t0=0.25,
         dt=0.25,
         tmax=0.5,
-        update_dt=False,
-        print_info=0,
-        increment_solver="opt_fp_test",
         increment_solver_options={"cfg": FingerprintedDictOption(1)},
     )
-    pb_opt_fp.nlsolve(
+    run_stage(
+        pb_opt_fp,
+        "opt_fp_test",
         t0=0.5,
-        dt=0.5,
-        tmax=1.0,
-        update_dt=False,
-        print_info=0,
-        increment_solver="opt_fp_test",
         increment_solver_options={"cfg": FingerprintedDictOption(2)},
     )
     assert fp_settings == [1, 2]
@@ -2240,75 +1845,10 @@ def test_modular_hardening_models_pass_two_stage_resident_solve():
         sm.viscoelastic_model(210000.0, 0.3, [(50000.0, 0.3, 1e4, 1e4)]),
     ]
     for model in models:
-        pb_ref = fd.problem.NonLinear(
-            fd.Assembly.create(
-                fd.weakform.StressEquilibrium(
-                    fd.constitutivelaw.Simcoon.from_modular(model)
-                ),
-                mesh,
-                n_elm_gp=1,
-            )
-        )
-        pb_ref.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
-        pb_ref.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 5e-3)
-        pb_ref.set_solver("direct_scipy")
-        pb_ref.set_nr_criterion("Force")
-        pb_ref.nlsolve(t0=0.0, dt=0.5, tmax=0.5, update_dt=False, print_info=0)
-        sol1 = pb_ref.get_dof_solution().copy()
-        f1 = pb_ref.get_ext_forces().copy()
-        pb_ref.nlsolve(t0=0.5, dt=0.5, tmax=1.0, update_dt=False, print_info=0)
-        sol2 = pb_ref.get_dof_solution().copy()
-        f2 = pb_ref.get_ext_forces().copy()
-
-        class ModularResident(IncrementAssembly):
-            def __init__(self, pb, _s1=sol1, _f1=f1, _s2=sol2, _f2=f2):
-                super().__init__(pb)
-                self.stage = 0
-                self._data = ((_s1, _f1), (_s2, _f2))
-
-            def solve_trial(self, pb, limit, tolerance):
-                s, f = self._data[self.stage]
-                self.stage += 1
-                self.force = f
-                return s, 1
-
-            def internal_force(self):
-                return self.force
-
-            def accept(self, pb):
-                return {}
-
-        pb = fd.problem.NonLinear(
-            fd.Assembly.create(
-                fd.weakform.StressEquilibrium(
-                    fd.constitutivelaw.Simcoon.from_modular(model)
-                ),
-                mesh,
-                n_elm_gp=1,
-            )
-        )
-        pb.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
-        pb.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 5e-3)
-        pb.set_nr_criterion("Force")
-        res = ModularResident(pb)
-        pb.change_assembly(res, update=False)
-        pb.nlsolve(
-            t0=0.0,
-            dt=0.5,
-            tmax=0.5,
-            update_dt=False,
-            print_info=0,
-            increment_solver=res,
-        )
-        pb.nlsolve(
-            t0=0.5,
-            dt=0.5,
-            tmax=1.0,
-            update_dt=False,
-            print_info=0,
-            increment_solver=res,
-        )
-        np.testing.assert_allclose(pb.get_dof_solution(), sol2, atol=1e-12)
+        reference = fd.constitutivelaw.Simcoon.from_modular(model)
+        stages = _reference_stages(mesh, reference, 5e-3)
+        law = fd.constitutivelaw.Simcoon.from_modular(model)
+        _check_stages(_replay_problem(mesh, law, stages, 5e-3), stages)
 
 
 def test_cached_named_solver_isolates_and_revalidates_retained_options(monkeypatch):
@@ -2335,23 +1875,14 @@ def test_cached_named_solver_isolates_and_revalidates_retained_options(monkeypat
     )
     pb1 = plate()
     caller_cfg = {"precision": "fp64"}
-    pb1.nlsolve(
-        t0=0.0,
-        dt=0.5,
-        tmax=0.5,
-        update_dt=False,
-        print_info=0,
-        increment_solver="plain_opt",
-        increment_solver_options={"cfg": caller_cfg},
+    run_stage(
+        pb1, "plain_opt", t0=0.0, tmax=0.5, increment_solver_options={"cfg": caller_cfg}
     )
     caller_cfg["precision"] = "fp32"
-    pb1.nlsolve(
+    run_stage(
+        pb1,
+        "plain_opt",
         t0=0.5,
-        dt=0.5,
-        tmax=1.0,
-        update_dt=False,
-        print_info=0,
-        increment_solver="plain_opt",
         increment_solver_options={"cfg": {"precision": "fp64"}},
     )
     assert len(plain_factory_calls) == 1
@@ -2385,23 +1916,12 @@ def test_cached_named_solver_isolates_and_revalidates_retained_options(monkeypat
     )
     pb2 = plate()
     opt1 = FingerprintedConfig("fp64")
-    pb2.nlsolve(
-        t0=0.0,
-        dt=0.5,
-        tmax=0.5,
-        update_dt=False,
-        print_info=0,
-        increment_solver="fp_opt",
-        increment_solver_options={"cfg": opt1},
-    )
+    run_stage(pb2, "fp_opt", t0=0.0, tmax=0.5, increment_solver_options={"cfg": opt1})
     opt1.precision = "fp32"
-    pb2.nlsolve(
+    run_stage(
+        pb2,
+        "fp_opt",
         t0=0.5,
-        dt=0.5,
-        tmax=1.0,
-        update_dt=False,
-        print_info=0,
-        increment_solver="fp_opt",
         increment_solver_options={"cfg": FingerprintedConfig("fp64")},
     )
     assert len(fp_factory_calls) == 2
@@ -2491,3 +2011,11 @@ def test_cyclic_configuration_is_not_cacheable():
     values = []
     values.append(values)
     assert options_key({"values": values}) is None
+
+
+def test_resident_cannot_be_attached_to_a_different_problem():
+    resident = IncrementAssembly(plate())
+    other = plate()
+    other.change_assembly(resident, update=False)
+    with pytest.raises(RuntimeError, match="out of sync"):
+        run_stage(other, resident)
