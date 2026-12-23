@@ -1,4 +1,5 @@
 from __future__ import annotations
+import hashlib
 import numpy as np
 from fedoo.core.assembly import Assembly
 from fedoo.core.assembly_sum import AssemblySum
@@ -65,8 +66,26 @@ def _snapshot_attr(value):
     """Return an equality-safe immutable summary of a model attribute."""
     if value is None or isinstance(value, (bool, int, float, str, bytes, type)):
         return (type(value), value)
+    if isinstance(value, np.generic):
+        return (type(value), value.item())
     if isinstance(value, np.ndarray):
-        return (np.ndarray, value.shape, str(value.dtype), value.tobytes())
+        if value.dtype.hasobject:
+            return (
+                np.ndarray,
+                value.shape,
+                str(value.dtype),
+                tuple(_snapshot_attr(item) for item in value.flat),
+            )
+        buf = memoryview(np.ascontiguousarray(value).ravel()).cast("B")
+        digest = hashlib.blake2b(buf, digest_size=16).digest()
+        return (np.ndarray, value.shape, str(value.dtype), digest)
+    if isinstance(value, (tuple, list)):
+        return (type(value), tuple(_snapshot_attr(item) for item in value))
+    if isinstance(value, dict):
+        return (
+            dict,
+            frozenset((_snapshot_attr(k), _snapshot_attr(v)) for k, v in value.items()),
+        )
     return (object, id(value))
 
 
@@ -123,6 +142,7 @@ class NonLinear(Problem):
         self._t_fact_inc = None  # frozen t_fact for the current increment
         self._force_elastic_next_iter = False  # flag to force the use of elastic matrix
         self._named_increment_solver = None
+        self._active_increment_fingerprint = None
 
         self.__assembly = assembly
         super().__init__(A, B, D, assembly.mesh, name, assembly.space)
@@ -505,6 +525,7 @@ class NonLinear(Problem):
         self._err0 = self.nr_parameters["err0"]  # initial error for NR error estimation
         self._t_fact_inc = None
         self._named_increment_solver = None
+        self._active_increment_fingerprint = None
         self.t0 = 0
         self.tmax = 1
         self.__iter = 0
@@ -516,6 +537,7 @@ class NonLinear(Problem):
         if isinstance(assembling, str):
             assembling = Assembly[assembling]
 
+        previous = self.__assembly
         self.__assembly = assembling
         self._time_integrators_compiled = False
         if (
@@ -523,6 +545,8 @@ class NonLinear(Problem):
             and self._named_increment_solver[3] is not assembling
         ):
             self._named_increment_solver = None
+        if previous is not assembling:
+            self._active_increment_fingerprint = None
         if update:
             self.update()
 
@@ -863,15 +887,13 @@ class NonLinear(Problem):
             selected = mask[dof_free]
             scale = parameters.get("reference")
             if scale is None:
-                scale = np.linalg.norm(force[mask], norm_type)
+                scale = _scaled_norm(force[mask], norm_type)
                 if scale == 0 and unit_reference:
                     scale = 1.0
             threshold = parameters.get("atol", 0) + parameters.get("rtol", 0) * scale
-            floor = np.linalg.norm(roundoff[mask], norm_type)
+            floor = _scaled_norm(roundoff[mask], norm_type)
             value = (
-                np.linalg.norm(residual[selected], norm_type)
-                if np.any(selected)
-                else 0.0
+                _scaled_norm(residual[selected], norm_type) if np.any(selected) else 0.0
             )
             if threshold == 0 and value > floor:
                 raise ValueError(
@@ -881,7 +903,10 @@ class NonLinear(Problem):
                 )
             # self-equilibrated field: reactions and residual are both noise
             threshold += floor
-            errors[field] = value / threshold if threshold else 0.0
+            if not np.isfinite(value) or not np.isfinite(threshold):
+                errors[field] = np.inf
+            else:
+                errors[field] = value / threshold if threshold else 0.0
         return errors
 
     def _flux_roundoff(self, factor=1e-10):
@@ -1601,33 +1626,65 @@ class NonLinear(Problem):
             if isinstance(self.__assembly, IncrementAssembly)
             else self.__assembly
         )
-        weakform = getattr(source, "weakform", None)
-        law = getattr(weakform, "constitutivelaw", None)
+        leaves = (
+            tuple(source.iter_leaf()) if hasattr(source, "iter_leaf") else (source,)
+        )
+        leaf_snapshots = []
+        for leaf in leaves:
+            mesh = getattr(leaf, "mesh", None)
+            weakform = getattr(leaf, "weakform", None)
+            wf_leaves = (
+                tuple(weakform.iter_leaf())
+                if weakform is not None and hasattr(weakform, "iter_leaf")
+                else (weakform,)
+            )
+            wf_snapshots = []
+            for wf in wf_leaves:
+                law = getattr(wf, "constitutivelaw", None)
+                wf_snapshots.append(
+                    (
+                        id(wf),
+                        type(wf),
+                        _snapshot_attr(getattr(wf, "nlgeom", None)),
+                        _snapshot_attr(getattr(wf, "incompressibility", None)),
+                        _snapshot_attr(getattr(wf, "corate", None)),
+                        id(law),
+                        type(law),
+                        _snapshot_attr(getattr(law, "umat", None)),
+                        _snapshot_attr(getattr(law, "umat_name", None)),
+                        _snapshot_attr(getattr(law, "integrator", None)),
+                        _snapshot_attr(getattr(law, "ncp", None)),
+                        _snapshot_attr(getattr(law, "tangent_mode", None)),
+                        _snapshot_attr(getattr(law, "is_isotropic", None)),
+                        _snapshot_attr(getattr(law, "local_frame", None)),
+                        _snapshot_attr(getattr(law, "n_statev", None)),
+                        _snapshot_attr(getattr(law, "use_elastic_lt", None)),
+                        _snapshot_attr(getattr(law, "E", None)),
+                        _snapshot_attr(getattr(law, "nu", None)),
+                        _snapshot_attr(getattr(law, "young_modulus", None)),
+                        _snapshot_attr(getattr(law, "poisson_ratio", None)),
+                        _snapshot_attr(getattr(law, "yield_stress", None)),
+                        _snapshot_attr(getattr(law, "props", None)),
+                    )
+                )
+            leaf_snapshots.append(
+                (
+                    id(leaf),
+                    id(mesh),
+                    _snapshot_attr(getattr(mesh, "elm_type", None)),
+                    _snapshot_attr(getattr(mesh, "nodes", None)),
+                    _snapshot_attr(getattr(mesh, "elements", None)),
+                    _snapshot_attr(getattr(leaf, "elm_type", None)),
+                    _snapshot_attr(getattr(leaf, "n_elm_gp", None)),
+                    _snapshot_attr(getattr(leaf, "mesh_change", None)),
+                    _snapshot_attr(getattr(leaf, "mat_lumping", None)),
+                    tuple(wf_snapshots),
+                )
+            )
         return (
             id(source),
-            id(getattr(source, "mesh", None)),
-            _snapshot_attr(getattr(source, "elm_type", None)),
-            _snapshot_attr(getattr(source, "n_elm_gp", None)),
-            _snapshot_attr(getattr(source, "mesh_change", None)),
-            _snapshot_attr(getattr(source, "mat_lumping", None)),
-            id(weakform),
-            type(weakform),
-            _snapshot_attr(getattr(weakform, "nlgeom", None)),
+            tuple(leaf_snapshots),
             _snapshot_attr(getattr(self, "nlgeom", None)),
-            _snapshot_attr(getattr(weakform, "incompressibility", None)),
-            _snapshot_attr(getattr(weakform, "corate", None)),
-            id(law),
-            type(law),
-            _snapshot_attr(getattr(law, "umat", None)),
-            _snapshot_attr(getattr(law, "umat_name", None)),
-            _snapshot_attr(getattr(law, "integrator", None)),
-            _snapshot_attr(getattr(law, "ncp", None)),
-            _snapshot_attr(getattr(law, "tangent_mode", None)),
-            _snapshot_attr(getattr(law, "is_isotropic", None)),
-            _snapshot_attr(getattr(law, "local_frame", None)),
-            _snapshot_attr(getattr(law, "E", None)),
-            _snapshot_attr(getattr(law, "nu", None)),
-            _snapshot_attr(getattr(law, "props", None)),
             _snapshot_attr(self.nr_parameters["criterion"]),
             _snapshot_attr(self.nr_parameters["norm_type"]),
         )
@@ -1852,12 +1909,24 @@ class NonLinear(Problem):
 
         from fedoo.core.increment import IncrementAssembly
 
+        active_resident = isinstance(self.__assembly, IncrementAssembly)
+        fingerprint = self._model_fingerprint()
+        if (
+            active_resident
+            and self._active_increment_fingerprint is not None
+            and self._active_increment_fingerprint != fingerprint
+        ):
+            raise RuntimeError(
+                "Model or material configuration changed while an external "
+                "IncrementAssembly is active; reset the problem first"
+            )
+
         pending_cache = None
+        clear_cache = False
         if isinstance(increment_solver, str):
             solver_name = increment_solver.lower()
             options = dict(increment_solver_options or {})
             freezable, frozen_options = _freeze_option(options)
-            fingerprint = self._model_fingerprint()
             cached = self._named_increment_solver
             if (
                 cached is not None
@@ -1871,49 +1940,54 @@ class NonLinear(Problem):
                 if validate_reuse is not None:
                     validate_reuse(self)
             else:
-                if (
-                    isinstance(self.__assembly, IncrementAssembly)
-                    and cached is not None
-                    and cached[0] == solver_name
-                    and freezable
-                    and cached[1] == frozen_options
-                    and cached[2] != fingerprint
-                ):
-                    raise RuntimeError(
-                        "Model or material configuration changed while an external "
-                        "IncrementAssembly is active; reset the problem first"
-                    )
-                self._named_increment_solver = None
                 factory = _load_solver("fedoo.increment_solvers", solver_name)
-                increment_solver = factory(self, **options)
-                if increment_solver is not None and not callable(increment_solver):
+                resolved = factory(self, **options)
+                if resolved is not None and not callable(resolved):
                     raise TypeError(
                         "An increment solver factory must return a callable or None"
                     )
+                if resolved is None and isinstance(self.__assembly, IncrementAssembly):
+                    raise RuntimeError(
+                        "Cannot run host iterations while an external IncrementAssembly "
+                        "is active; pass the active increment_solver or reset the problem first"
+                    )
+                increment_solver = resolved
                 if increment_solver is not None and freezable:
                     pending_cache = (solver_name, frozen_options, increment_solver)
+                else:
+                    clear_cache = True
         elif increment_solver_options is not None:
             raise TypeError(
                 "increment_solver_options requires a named increment_solver"
             )
         else:
+            if increment_solver is None and active_resident:
+                raise RuntimeError(
+                    "Cannot run host iterations while an external IncrementAssembly "
+                    "is active; pass the active increment_solver or reset the problem first"
+                )
+            if (
+                active_resident
+                and self._active_increment_fingerprint is not None
+                and increment_solver is self.__assembly
+            ):
+                validate_reuse = getattr(increment_solver, "validate_reuse", None)
+                if validate_reuse is not None:
+                    validate_reuse(self)
             if (
                 self._named_increment_solver is not None
                 and increment_solver is not self._named_increment_solver[3]
             ):
-                self._named_increment_solver = None
-
-        if increment_solver is None and isinstance(self.__assembly, IncrementAssembly):
-            raise RuntimeError(
-                "Cannot run host iterations while an external IncrementAssembly "
-                "is active; pass the active increment_solver or reset the problem first"
-            )
+                clear_cache = True
 
         commit = rollback = None
         if increment_solver is not None:
             self.check_increment_solver()
             commit = getattr(increment_solver, "commit", None)
             rollback = getattr(increment_solver, "rollback", None)
+
+        if clear_cache:
+            self._named_increment_solver = None
 
         self.init_bc_start_value()
 
@@ -1932,11 +2006,17 @@ class NonLinear(Problem):
                 "initializes. Create a new problem for the transient stage "
                 "(the assembly can be reused)."
             )
+        settled_fingerprint = self._model_fingerprint()
+        if (
+            isinstance(self.__assembly, IncrementAssembly)
+            and self._active_increment_fingerprint is None
+        ):
+            self._active_increment_fingerprint = settled_fingerprint
         if pending_cache is not None:
             self._named_increment_solver = (
                 pending_cache[0],
                 pending_cache[1],
-                self._model_fingerprint(),
+                settled_fingerprint,
                 pending_cache[2],
             )
 

@@ -425,6 +425,24 @@ def test_tiny_fp64_forces_do_not_underflow_norm_to_zero():
     expected = np.sqrt(len(pb2._dof_free) / pb2.n_dof)
     np.testing.assert_allclose(pb2.compute_nr_error(), expected, rtol=1e-14)
 
+    # Coupled displacement-temperature Force path must also avoid 1e-200 underflow.
+    space = fd.ModelingSpace("2Dplane")
+    space.new_variable("Temp")
+    mesh = fd.mesh.rectangle_mesh(3, 3, elm_type="tri3")
+    mat = fd.constitutivelaw.ElasticIsotrop(1e3, 0.3)
+    asm = fd.Assembly.create(
+        fd.weakform.StressEquilibrium(mat, space=space), mesh, n_elm_gp=1
+    )
+    pb_th = fd.problem.NonLinear(asm)
+    pb_th.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
+    pb_th.bc.add("Dirichlet", mesh.node_sets["left"], "Temp", 0.0)
+    pb_th.set_nr_criterion("Force")
+    pb_th.initialize()
+    pb_th.apply_boundary_conditions(1.0, 0.0)
+    pb_th.set_D(np.full(pb_th.n_dof, -1e-200, dtype=np.float64))
+    err_th = pb_th.compute_nr_error()
+    np.testing.assert_allclose(err_th, np.sqrt(2.0), rtol=1e-14)
+
 
 def test_displacement_check_rejects_swapped_variables_and_mismatched_elm_type():
     from fedoo.core.increment import UnsupportedModelError, check_displacement_problem
@@ -580,7 +598,8 @@ def test_named_resident_solver_reuses_across_stages_and_blocks_broken_fallback(
     assert len(created) == 1
     np.testing.assert_allclose(pb.get_dof_solution(), solution, atol=1e-12)
 
-    # A fallback returning None while IncrementAssembly is still installed fails loudly.
+    # A fallback returning None while IncrementAssembly is still installed fails loudly
+    # without destroying the cached solver so retrying the original name still works.
     with pytest.raises(RuntimeError, match="IncrementAssembly"):
         pb.nlsolve(
             t0=1.0,
@@ -591,6 +610,12 @@ def test_named_resident_solver_reuses_across_stages_and_blocks_broken_fallback(
             increment_solver="demo",
             increment_solver_options={"fallback": "cpu"},
         )
+    with pytest.raises(RuntimeError, match="IncrementAssembly"):
+        pb.nlsolve(t0=1.0, dt=0.5, tmax=1.5, update_dt=False, print_info=0)
+    pb.nlsolve(
+        t0=1.0, dt=0.5, tmax=1.5, update_dt=False, print_info=0, increment_solver="demo"
+    )
+    assert len(created) == 1
 
     pb.reset()
     pb.bc.remove(stage2)
@@ -649,6 +674,46 @@ def test_cached_named_solver_detects_material_mutation_host_advance_and_option_m
             update_dt=False,
             print_info=0,
             increment_solver="demo",
+        )
+    # Direct callable invocation must also be blocked after material mutation.
+    with pytest.raises(RuntimeError, match="configuration changed"):
+        pb.nlsolve(
+            t0=0.5,
+            dt=0.5,
+            tmax=1.0,
+            update_dt=False,
+            print_info=0,
+            increment_solver=pb.assembly,
+        )
+
+    # 1a) In-place mesh coordinate and connectivity mutations are also caught.
+    pb_mesh = plate()
+    right_m = pb_mesh.mesh.node_sets["right"]
+    pb_mesh.bc.remove(list(pb_mesh.bc.list_all())[-1])
+    pb_mesh.bc.add("Dirichlet", right_m, "DispX", 0.5e-2)
+    pb_mesh.nlsolve(
+        t0=0.0, dt=0.5, tmax=0.5, update_dt=False, print_info=0, increment_solver="demo"
+    )
+    pb_mesh.mesh.nodes[0, 0] += 0.1
+    with pytest.raises(RuntimeError, match="configuration changed"):
+        pb_mesh.nlsolve(
+            t0=0.5,
+            dt=0.5,
+            tmax=1.0,
+            update_dt=False,
+            print_info=0,
+            increment_solver=pb_mesh.assembly,
+        )
+    pb_mesh.mesh.nodes[0, 0] -= 0.1
+    pb_mesh.mesh.elements[0, [1, 2]] = pb_mesh.mesh.elements[0, [2, 1]]
+    with pytest.raises(RuntimeError, match="configuration changed"):
+        pb_mesh.nlsolve(
+            t0=0.5,
+            dt=0.5,
+            tmax=1.0,
+            update_dt=False,
+            print_info=0,
+            increment_solver=pb_mesh.assembly,
         )
 
     # 1b) Mutating Simcoon integrator or umat behind an active IncrementAssembly is rejected.
@@ -724,6 +789,49 @@ def test_cached_named_solver_detects_material_mutation_host_advance_and_option_m
                 print_info=0,
                 increment_solver="sim_demo",
             )
+        with pytest.raises(RuntimeError, match="configuration changed"):
+            pb_s.nlsolve(
+                t0=0.5,
+                dt=0.5,
+                tmax=1.0,
+                update_dt=False,
+                print_info=0,
+                increment_solver=pb_s.assembly,
+            )
+
+    # 1c) validate_reuse() is also invoked on direct callable reuse of an active IncrementAssembly.
+    reuse_checks = []
+
+    class ValidatedResident(ResidentCheck):
+        def validate_reuse(self, pb):
+            reuse_checks.append(pb.t0)
+
+    pb_val = plate()
+    right_v = pb_val.mesh.node_sets["right"]
+    pb_val.bc.remove(list(pb_val.bc.list_all())[-1])
+    bc_v = pb_val.bc.add("Dirichlet", right_v, "DispX", 0.5e-2)
+    val_asm = ValidatedResident(pb_val)
+    pb_val.change_assembly(val_asm, update=False)
+    pb_val.nlsolve(
+        t0=0.0,
+        dt=0.5,
+        tmax=0.5,
+        update_dt=False,
+        print_info=0,
+        increment_solver=val_asm,
+    )
+    assert reuse_checks == []
+    pb_val.bc.remove(bc_v)
+    pb_val.bc.add("Dirichlet", right_v, "DispX", 1e-2)
+    pb_val.nlsolve(
+        t0=0.5,
+        dt=0.5,
+        tmax=1.0,
+        update_dt=False,
+        print_info=0,
+        increment_solver=val_asm,
+    )
+    assert reuse_checks == [0.5]
 
     # 2) Intervening host solve or nested option mutation invalidates a cached non-resident solver.
     seen_opts = []
