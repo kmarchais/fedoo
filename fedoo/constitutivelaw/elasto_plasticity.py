@@ -168,6 +168,12 @@ class ElastoPlasticity(MechanicalUMAT):
                         beta * hardening_modulus * np.asarray(plasticity) ** (beta - 1)
                     )
 
+            def configuration():
+                return hardening_modulus, beta
+
+            hardening_function.configuration_fingerprint = configuration
+            hardening_function_derivative.configuration_fingerprint = configuration
+
         elif function_type == "user":
             hardening_function = kwargs.get("hardening_function")
             hardening_function_derivative = kwargs.get("hardening_function_derivative")

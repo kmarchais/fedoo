@@ -5,13 +5,47 @@ from fedoo.core.assembly_sum import AssemblySum
 from fedoo.core.problem import Problem
 from fedoo.core.time_evolution import normalize_time_evolution
 from fedoo.problem.line_search import line_search, _line_search_manager
-from fedoo.core.base import InvalidKinematicStateError
+from fedoo.core.base import InvalidKinematicStateError, _load_solver
+from ._configuration import (
+    NamedSolver,
+    Unverifiable,
+    _key,
+    copy_options,
+    material_key,
+    options_key,
+)
 import warnings
 from typing import Callable
 
 
 # measured floor of a residual: 0.2 eps |A||x| (20 eps in finite strain)
 _FIELDS_ROUNDOFF = 1e3 * np.finfo(float).eps
+
+
+def _scaled_norm(values, norm_type):
+    """Compute a vector norm in FP64 without intermediate square under/overflow."""
+    arr = np.asarray(values, dtype=np.float64)
+    if arr.size == 0:
+        return 0.0
+    if not np.isfinite(arr).all():
+        return np.inf
+    if norm_type == 0:
+        return float(np.linalg.norm(arr, 0))
+    scale = float(np.max(np.abs(arr)))
+    if scale == 0.0:
+        return 0.0
+    return float(scale * np.linalg.norm(arr / scale, norm_type))
+
+
+def _normalize_nlgeom(wf_nlgeom, pb_nlgeom):
+    value = pb_nlgeom if wf_nlgeom is None else wf_nlgeom
+    if isinstance(value, bool):
+        return "UL" if value else False
+    if isinstance(value, str):
+        upper = value.upper()
+        if upper in ("UL", "TL"):
+            return upper
+    return value
 
 
 class NonLinear(Problem):
@@ -66,6 +100,8 @@ class NonLinear(Problem):
         )
         self._t_fact_inc = None  # frozen t_fact for the current increment
         self._force_elastic_next_iter = False  # flag to force the use of elastic matrix
+        self._named_increment_solver = None
+        self._reset_epoch = 0
 
         self.__assembly = assembly
         super().__init__(A, B, D, assembly.mesh, name, assembly.space)
@@ -447,6 +483,8 @@ class NonLinear(Problem):
 
         self._err0 = self.nr_parameters["err0"]  # initial error for NR error estimation
         self._t_fact_inc = None
+        self._named_increment_solver = None
+        self._reset_epoch += 1
         self.t0 = 0
         self.tmax = 1
         self.__iter = 0
@@ -460,6 +498,11 @@ class NonLinear(Problem):
 
         self.__assembly = assembling
         self._time_integrators_compiled = False
+        if (
+            self._named_increment_solver is not None
+            and self._named_increment_solver.solver is not assembling
+        ):
+            self._named_increment_solver = None
         if update:
             self.update()
 
@@ -687,16 +730,20 @@ class NonLinear(Problem):
                 if errors is not None:
                     self.nr_errors = errors
                     return float(np.max(list(errors.values())))
-                # Reevaluate the current force scale at each Newton iteration.
-                err0 = np.linalg.norm(
-                    self.get_ext_forces(include_mpc=False),
-                    norm_type,
-                )
+                # Reevaluate the current force scale at each Newton iteration in FP64.
+                err0 = _scaled_norm(self.get_ext_forces(include_mpc=False), norm_type)
                 if err0 == 0:
-                    err0 = 1
+                    err0 = 1.0
             else:
-                err0 = self._err0
-            return np.linalg.norm(self._get_free_dof_residual(), norm_type) / err0
+                err0 = float(self._err0)
+                if not np.isfinite(err0) or err0 <= 0:
+                    raise ValueError("Force reference err0 must be finite and positive")
+            if not np.isfinite(err0) or err0 <= 0:
+                return np.inf
+            residual = _scaled_norm(self._get_free_dof_residual(), norm_type)
+            if not np.isfinite(residual):
+                return np.inf
+            return float(residual / err0)
         else:  # self.nr_parameters['criterion'] == 'Work': work criterion
             # initialize the value of self._err0
             if self._err0 is None:
@@ -796,15 +843,13 @@ class NonLinear(Problem):
             selected = mask[dof_free]
             scale = parameters.get("reference")
             if scale is None:
-                scale = np.linalg.norm(force[mask], norm_type)
+                scale = _scaled_norm(force[mask], norm_type)
                 if scale == 0 and unit_reference:
                     scale = 1.0
             threshold = parameters.get("atol", 0) + parameters.get("rtol", 0) * scale
-            floor = np.linalg.norm(roundoff[mask], norm_type)
+            floor = _scaled_norm(roundoff[mask], norm_type)
             value = (
-                np.linalg.norm(residual[selected], norm_type)
-                if np.any(selected)
-                else 0.0
+                _scaled_norm(residual[selected], norm_type) if np.any(selected) else 0.0
             )
             if threshold == 0 and value > floor:
                 raise ValueError(
@@ -814,7 +859,10 @@ class NonLinear(Problem):
                 )
             # self-equilibrated field: reactions and residual are both noise
             threshold += floor
-            errors[field] = value / threshold if threshold else 0.0
+            if not np.isfinite(value) or not np.isfinite(threshold):
+                errors[field] = np.inf
+            else:
+                errors[field] = value / threshold if threshold else 0.0
         return errors
 
     def _flux_roundoff(self, factor=1e-10):
@@ -1500,6 +1548,241 @@ class NonLinear(Problem):
         self._t_fact_inc = None
         return 0, subiter, error
 
+    def check_increment_solver(self):
+        """Raise ValueError if the configured analysis requires Fedoo's own iterations."""
+        if (
+            self.time_integrators
+            or self.nr_parameters["criterion"] != "Force"
+            or self._step_size_callback
+            or self._step_filter_callback
+            or self._ls_callbacks
+            or self.bc._update_during_inc
+        ):
+            raise ValueError(
+                "increment_solver requires a static Force problem without "
+                "line search, step filters or evolving constraints"
+            )
+        norm_type = self.nr_parameters["norm_type"]
+        if norm_type is not None:
+            if isinstance(norm_type, (bool, np.bool_)) or not isinstance(
+                norm_type, (int, float, np.integer, np.floating)
+            ):
+                raise ValueError(
+                    "increment_solver requires a valid vector norm order "
+                    "(None, inf, or >= 1)"
+                )
+            try:
+                order = float(norm_type)
+            except OverflowError as exc:
+                raise ValueError(
+                    "increment_solver requires a valid vector norm order "
+                    "(None, inf, or >= 1)"
+                ) from exc
+            if np.isnan(order) or order < 1.0:
+                raise ValueError(
+                    "increment_solver requires a valid vector norm order "
+                    "(None, inf, or >= 1)"
+                )
+        err0 = self.nr_parameters["err0"]
+        if err0 is not None:
+            try:
+                value = float(err0)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    "Force reference err0 must be finite and positive"
+                ) from exc
+            if not np.isfinite(value) or value <= 0:
+                raise ValueError("Force reference err0 must be finite and positive")
+
+    def _model_fingerprint(self, source=None):
+        """Snapshot the active assembly, weakform and material configuration."""
+        from fedoo.core.increment import IncrementAssembly
+
+        if source is None:
+            source = (
+                self.__assembly.source
+                if isinstance(self.__assembly, IncrementAssembly)
+                else self.__assembly
+            )
+
+        def weakform_key(form):
+            return (
+                id(form),
+                _key(_normalize_nlgeom(getattr(form, "nlgeom", None), self.nlgeom)),
+                _key(getattr(form, "incompressibility", None)),
+                _key(getattr(form, "_corate", getattr(form, "corate", None))),
+                _key(getattr(form, "convert_tangent", None)),
+                material_key(getattr(form, "constitutivelaw", None)),
+            )
+
+        def leaves(obj):
+            return obj.iter_leaf() if hasattr(obj, "iter_leaf") else (obj,)
+
+        def assembly_key(leaf):
+            mesh = getattr(leaf, "mesh", None)
+            return (
+                id(leaf),
+                id(mesh),
+                tuple(
+                    _key(getattr(mesh, k, None))
+                    for k in ("elm_type", "nodes", "elements")
+                ),
+                tuple(
+                    _key(getattr(leaf, k, None))
+                    for k in (
+                        "elm_type",
+                        "n_elm_gp",
+                        "mesh_change",
+                        "mat_lumping",
+                        "_initial_statev_components",
+                    )
+                ),
+                tuple(
+                    weakform_key(wf) for wf in leaves(getattr(leaf, "weakform", None))
+                ),
+            )
+
+        try:
+            return (
+                id(source),
+                tuple(map(assembly_key, leaves(source))),
+                _key(_normalize_nlgeom(self.nlgeom, self.nlgeom)),
+                _key(self.nr_parameters["criterion"]),
+                _key(self.nr_parameters["norm_type"]),
+            )
+        except Unverifiable:
+            return None
+
+    def _check_resident_state(self):
+        """Reject stale, post-reset, or mutated active IncrementAssembly state."""
+        from fedoo.core.increment import IncrementAssembly
+
+        if not isinstance(self.__assembly, IncrementAssembly):
+            return
+        resident = self.__assembly
+        if getattr(resident, "_reset_epoch", self._reset_epoch) != self._reset_epoch:
+            raise RuntimeError(
+                "Cannot reuse an IncrementAssembly after problem.reset(); "
+                "create a new solver"
+            )
+        if getattr(resident, "_expected_iter", self.__iter) != self.__iter:
+            raise RuntimeError(
+                "IncrementAssembly state is out of sync with problem history; "
+                "reset the problem first"
+            )
+        expected = resident._model_fingerprint
+        current = self._model_fingerprint()
+        if expected is None:
+            raise RuntimeError(
+                "Model or material configuration cannot be verified for "
+                "IncrementAssembly reuse because it contains an opaque "
+                "callable or dependency; implement configuration_fingerprint() "
+                "or use host iterations"
+            )
+        if expected != current:
+            raise RuntimeError(
+                "Model or material configuration changed while an external "
+                "IncrementAssembly is active; reset the problem first"
+            )
+        retained = vars(resident).get("_retained_options")
+        if retained is not None:
+            expected_opts, passed_opts = retained
+            if expected_opts is None:
+                raise RuntimeError(
+                    "Named increment solver options cannot be verified for "
+                    "IncrementAssembly reuse because they contain an opaque "
+                    "or unfreezable value; implement configuration_fingerprint() "
+                    "or use plain options"
+                )
+            if options_key(passed_opts) != expected_opts:
+                raise RuntimeError(
+                    "Named increment solver options changed while an external "
+                    "IncrementAssembly is active; reset the problem first"
+                )
+
+    def _external_increment(self, solver, max_subiter, tol_nr):
+        """Check a trial against the full constraint map and Fedoo's residual."""
+        from fedoo.core.increment import IncrementAssembly
+
+        self.check_increment_solver()
+        self._alpha = 1
+        self.apply_boundary_conditions(self.t_fact, self.t_fact_old)
+        self._check_resident_state()
+        try:
+            total, count = solver(self, max_subiter, tol_nr)
+        except InvalidKinematicStateError:
+            return False, 0, np.inf
+        if (
+            isinstance(count, (bool, np.bool_))
+            or not isinstance(count, (int, np.integer))
+            or not 0 <= count <= max_subiter
+        ):
+            raise ValueError("Invalid external iteration count")
+        if total is None:
+            return False, count, np.inf
+        if isinstance(total, np.ma.MaskedArray):
+            raise ValueError(
+                "Invalid external displacement: masked arrays are not allowed"
+            )
+        total = np.asarray(total)
+        if (
+            total.shape != (self.n_dof,)
+            or total.dtype.kind not in "fiu"
+            or not np.isfinite(total).all()
+        ):
+            raise ValueError("Invalid external displacement")
+        total_f = total.astype(float, copy=False)
+        if isinstance(self.__assembly, IncrementAssembly):
+            trial_disp = getattr(self.__assembly, "_trial_displacement", None)
+            if (
+                not self.__assembly.pending
+                or trial_disp is None
+                or not np.array_equal(total_f, trial_disp)
+            ):
+                raise ValueError(
+                    "External displacement does not match the active IncrementAssembly trial"
+                )
+        u_prev = (
+            np.full(self.n_dof, float(self._U))
+            if np.isscalar(self._U)
+            else np.asarray(self._U, dtype=float)
+        )
+        with np.errstate(over="ignore", invalid="ignore"):
+            self._dU = total_f - u_prev
+        if not np.isfinite(self._dU).all():
+            raise ValueError("External displacement increment overflowed")
+        with np.errstate(over="ignore", invalid="ignore"):
+            if self._MFext is None:
+                # On free DOFs the Dirichlet projection is the identity.
+                slave = self._dof_slave
+                actual = self._dU[slave]
+                projected = self._Xbc[slave]
+                scale = np.maximum.reduce(
+                    (np.abs(u_prev[slave]), np.abs(total_f[slave]), np.abs(projected))
+                )
+            else:
+                actual = self._dU
+                free_actual = actual[self._dof_free]
+                projected = self._MatCB @ free_actual + self._Xbc
+                row_scale = abs(self._MatCB) @ np.abs(free_actual) + np.abs(self._Xbc)
+                scale = np.maximum.reduce(
+                    (np.abs(u_prev), np.abs(total_f), np.abs(projected), row_scale)
+                )
+            ok = (
+                np.isfinite(actual).all()
+                and np.isfinite(projected).all()
+                and np.isfinite(scale).all()
+                and np.all(np.abs(actual - projected) <= 1e-12 * scale)
+            )
+        if not ok:
+            raise ValueError("External displacement violates constraints")
+        try:
+            self.update("vector")
+        except InvalidKinematicStateError:
+            return False, count, np.inf
+        error = self.compute_nr_error()
+        return np.isfinite(error) and 0.0 <= error <= tol_nr, count, error
+
     def nlsolve(
         self,
         dt: float = 0.1,
@@ -1517,6 +1800,8 @@ class NonLinear(Problem):
         exec_callback_at_each_iter: bool | None = None,
         dt_max: float | None = None,
         max_increment: dict[str, float] | None = None,
+        increment_solver: Callable | str | None = None,
+        increment_solver_options: dict | None = None,
     ) -> None:
         """Solve the non linear problem using the newton-raphson algorithm.
 
@@ -1601,6 +1886,31 @@ class NonLinear(Problem):
         exec_callback_at_each_iter, bool, default = False
             If True, the callback function is executed after each time
             iteration.
+        increment_solver : callable or str, optional
+            For a static Force problem, call solver(problem, max_subiter,
+            tol_nr) after applying boundary conditions. Return total DOFs in
+            Fedoo order and an iteration count, or (None, count) to reject.
+            Fedoo checks constraints, updates the material and checks force
+            equilibrium. Optional commit(problem) and rollback(problem)
+            hooks finalize or discard trial history. The solver must leave
+            Fedoo's committed state untouched.
+
+            A name selects a factory from the ``fedoo.increment_solvers``
+            entry point group. Fedoo calls the factory before initialization
+            and reuses the returned solver across subsequent ``nlsolve`` stages
+            when called with the same name, equivalent immutable options, and
+            an unchanged assembly, weakform and material configuration. Reuse
+            is invalidated by :meth:`reset`, :meth:`change_assembly`, or an
+            intervening stage run with another solver or host iterations.
+            Changing the model or material configuration while an external
+            :class:`~fedoo.core.increment.IncrementAssembly` is active requires
+            :meth:`reset` first. Custom materials, callbacks and opaque options must
+            implement ``configuration_fingerprint()`` for reuse. Return plain
+            values covering every parameter that affects the solver, including
+            inherited parameters and external dependencies. Exclude trial and
+            committed history. Fedoo checks the key before each resident trial.
+        increment_solver_options : dict, optional
+            Keyword arguments for a named factory, e.g. ``{"device": "cpu"}``.
         """
         # parameters
         if tmax is not None:
@@ -1654,6 +1964,114 @@ class NonLinear(Problem):
         else:
             next_time = self.tmax  # next_time is the next exact time where the algorithm have to stop for output purpose
 
+        from fedoo.core.increment import IncrementAssembly
+
+        prev_assembly = self.__assembly
+        active_resident = isinstance(prev_assembly, IncrementAssembly)
+        cached = self._named_increment_solver
+        fingerprint = None
+        if active_resident:
+            self._check_resident_state()
+            fingerprint = prev_assembly._model_fingerprint
+        elif cached is not None and isinstance(increment_solver, str):
+            fingerprint = self._model_fingerprint()
+
+        pending_cache = None
+        clear_cache = False
+        reused_named = False
+        if isinstance(increment_solver, str):
+            solver_name = increment_solver.lower()
+            options = dict(increment_solver_options or {})
+            key = options_key(options)
+            if cached is not None and cached.matches(solver_name, key, fingerprint):
+                increment_solver = cached.solver
+                reused_named = True
+            else:
+                factory = _load_solver("fedoo.increment_solvers", solver_name)
+                factory_options = copy_options(options) if key is not None else options
+                resolved = factory(self, **factory_options)
+                if resolved is not None and not callable(resolved):
+                    raise TypeError(
+                        "An increment solver factory must return a callable or None"
+                    )
+                if resolved is None and isinstance(self.__assembly, IncrementAssembly):
+                    raise RuntimeError(
+                        "Cannot run host iterations while an external IncrementAssembly "
+                        "is active; pass the active increment_solver or reset the problem first"
+                    )
+                increment_solver = resolved
+                # A factory may return a wrapper around the assembly it installed.
+                installed = self.__assembly
+                if isinstance(installed, IncrementAssembly) and factory_options:
+                    installed._retained_options = (key, factory_options)
+                if resolved is not None and key is not None:
+                    pending_cache = NamedSolver(
+                        solver_name, key, resolved, factory_options
+                    )
+                else:
+                    clear_cache = True
+        elif increment_solver_options is not None:
+            raise TypeError(
+                "increment_solver_options requires a named increment_solver"
+            )
+        else:
+            if active_resident and increment_solver is None:
+                raise RuntimeError(
+                    "Cannot run host iterations while an external IncrementAssembly "
+                    "is active; pass the active increment_solver or reset the problem first"
+                )
+            if (
+                self._named_increment_solver is not None
+                and increment_solver is not self._named_increment_solver.solver
+            ):
+                clear_cache = True
+
+        resident = (
+            self.__assembly if isinstance(self.__assembly, IncrementAssembly) else None
+        )
+        commit = rollback = None
+        if increment_solver is not None:
+            self.check_increment_solver()
+            if resident is not None:
+                if type(
+                    resident
+                ).commit is not IncrementAssembly.commit or "commit" in vars(resident):
+                    raise TypeError(
+                        "IncrementAssembly subclasses must override accept(), not commit()"
+                    )
+                if increment_solver is not resident:
+                    if getattr(increment_solver, "commit", None) not in (
+                        None,
+                        resident.commit,
+                    ) or getattr(increment_solver, "rollback", None) not in (
+                        None,
+                        resident.rollback,
+                    ):
+                        raise TypeError(
+                            "Wrappers around an active IncrementAssembly must not "
+                            "define separate commit or rollback hooks"
+                        )
+                commit = resident.commit
+                rollback = resident.rollback
+            else:
+                commit = getattr(increment_solver, "commit", None)
+                rollback = getattr(increment_solver, "rollback", None)
+
+        if reused_named:
+            validate_reuse = getattr(increment_solver, "validate_reuse", None)
+            if validate_reuse is not None:
+                validate_reuse(self)
+        if resident is not None and (reused_named or getattr(resident, "_used", False)):
+            if not reused_named or resident is not increment_solver:
+                validate_reuse = getattr(resident, "validate_reuse", None)
+                if validate_reuse is not None:
+                    validate_reuse(self)
+
+        if resident is not None and resident is not prev_assembly:
+            self._check_resident_state()
+        if clear_cache:
+            self._named_increment_solver = None
+
         self.init_bc_start_value()
 
         self.time = self.t0  # time at the begining of the iteration
@@ -1670,6 +2088,18 @@ class NonLinear(Problem):
                 "solve, but they are only compiled when the problem "
                 "initializes. Create a new problem for the transient stage "
                 "(the assembly can be reused)."
+            )
+        if pending_cache is not None:
+            pending_cache.model = (
+                resident._model_fingerprint
+                if resident is not None
+                else self._model_fingerprint()
+            )
+            self._named_increment_solver = (
+                pending_cache
+                if pending_cache.model is not None
+                and options_key(pending_cache.options) == pending_cache.key
+                else None
             )
 
         restart = False  # bool to know if the iteration is another attempt
@@ -1707,14 +2137,35 @@ class NonLinear(Problem):
             else:
                 self.set_start(save_results, callback)
 
-            # self.solve_time_increment = Newton Raphson loop
-            convergence, nb_nr_iter, error = self.solve_time_increment(
-                max_subiter, tol_nr
-            )
-
             increment_ratio = 0.0
+            try:
+                if increment_solver is None:
+                    convergence, nb_nr_iter, error = self.solve_time_increment(
+                        max_subiter, tol_nr
+                    )
+                else:
+                    convergence, nb_nr_iter, error = self._external_increment(
+                        increment_solver, max_subiter, tol_nr
+                    )
+                if convergence and max_increment:
+                    increment_ratio, limited = self._increment_ratio(max_increment)
+                accepted = convergence and increment_ratio <= 1
+                if accepted and commit is not None:
+                    commit(self)
+            except Exception:
+                if increment_solver is not None:
+                    self.to_start()
+                    if rollback is not None:
+                        rollback(self)
+                raise
+            if not accepted and rollback is not None:
+                try:
+                    rollback(self)
+                except Exception:
+                    self.to_start()
+                    raise
+
             if convergence and max_increment:
-                increment_ratio, limited = self._increment_ratio(max_increment)
                 if increment_ratio > 1:
                     message = (
                         f"The change of '{limited}' over the increment is "
@@ -1743,6 +2194,9 @@ class NonLinear(Problem):
                 self._auto_tangent_retry = False
                 self.time = self.time + self.dtime  # update time value
                 self.__iter += 1
+                if resident is not None:
+                    resident._expected_iter = self.__iter
+                    resident._used = True
 
                 if self.print_info > 0:
                     print(
