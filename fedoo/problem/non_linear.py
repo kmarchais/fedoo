@@ -35,6 +35,33 @@ def _scaled_norm(values, norm_type):
     return float(scale * np.linalg.norm(arr / scale, norm_type))
 
 
+def _clone_plain_option(value, _seen=None):
+    """Deep-copy exact plain container options to isolate cached factories."""
+    value_type = type(value)
+    if value_type in (tuple, list, set, frozenset, dict):
+        seen = set() if _seen is None else _seen
+        obj_id = id(value)
+        if obj_id in seen:
+            return value
+        seen.add(obj_id)
+        try:
+            if value_type is tuple:
+                return tuple(_clone_plain_option(item, seen) for item in value)
+            if value_type is list:
+                return [_clone_plain_option(item, seen) for item in value]
+            if value_type is set:
+                return {_clone_plain_option(item, seen) for item in value}
+            if value_type is frozenset:
+                return frozenset(_clone_plain_option(item, seen) for item in value)
+            return {
+                _clone_plain_option(k, seen): _clone_plain_option(v, seen)
+                for k, v in value.items()
+            }
+        finally:
+            seen.remove(obj_id)
+    return value
+
+
 def _freeze_option(value, _seen=None, _depth=0):
     """Convert nested plain options into an immutable snapshot for cache keys."""
     if _depth > 6:
@@ -172,17 +199,24 @@ _C_DESCRIPTOR_TYPES = (
 
 
 def _snapshot_modular_part(modular_mod, value, seen, depth):
-    if depth > 6:
+    if depth > 32:
         return _OpaqueValue()
     value_type = type(value)
     if value_type in (tuple, list):
-        return (
-            value_type,
-            tuple(
-                _snapshot_modular_part(modular_mod, item, seen, depth + 1)
-                for item in value
-            ),
-        )
+        obj_id = id(value)
+        if obj_id in seen:
+            return ("cycle", obj_id)
+        seen.add(obj_id)
+        try:
+            return (
+                value_type,
+                tuple(
+                    _snapshot_modular_part(modular_mod, item, seen, depth + 1)
+                    for item in value
+                ),
+            )
+        finally:
+            seen.remove(obj_id)
     if (
         getattr(value_type, "__module__", None) == "simcoon.modular"
         and getattr(modular_mod, value_type.__name__, None) is value_type
@@ -208,7 +242,7 @@ def _snapshot_modular_part(modular_mod, value, seen, depth):
             )
         finally:
             seen.remove(obj_id)
-    return _snapshot_attr(value, seen, depth)
+    return _snapshot_attr(value, seen, 0)
 
 
 def _snapshot_modular_material(val, seen, depth):
@@ -219,16 +253,14 @@ def _snapshot_modular_material(val, seen, depth):
     if modular_cls is None or type(val) is not modular_cls:
         return _snapshot_attr(val, seen, depth)
     try:
-        props_snap = _snapshot_ndarray(
-            np.asarray(val.props, dtype=np.float64), seen, depth
-        )
+        props_snap = _snapshot_ndarray(np.asarray(val.props, dtype=np.float64), seen, 0)
         return (
             modular_cls,
             str(val.umat_name),
             int(val.nstatev),
             props_snap,
-            _snapshot_modular_part(modular_mod, val._elasticity, seen, depth + 1),
-            _snapshot_modular_part(modular_mod, val._mechanisms, seen, depth + 1),
+            _snapshot_modular_part(modular_mod, val._elasticity, seen, 0),
+            _snapshot_modular_part(modular_mod, val._mechanisms, seen, 0),
         )
     except Exception:
         return _OpaqueValue()
@@ -414,14 +446,14 @@ def _snapshot_ndarray(value, seen, depth):
 
 def _snapshot_attr(value, _seen=None, _depth=0):
     """Return an equality-safe immutable summary of a model attribute."""
-    if _depth > 6:
-        return _OpaqueValue()
     value_type = type(value)
     if value is None or value_type in (bool, int, float, complex, str, bytes):
         return (value_type, value)
     if value_type in (slice, range):
         return (value_type, value.start, value.stop, value.step)
     if isinstance(value, (type, types.ModuleType)):
+        return _OpaqueValue()
+    if _depth > 6:
         return _OpaqueValue()
     seen = set() if _seen is None else _seen
     if callable(value):
@@ -2218,6 +2250,14 @@ class NonLinear(Problem):
                 "Model or material configuration changed while an external "
                 "IncrementAssembly is active; reset the problem first"
             )
+        cached = self._named_increment_solver
+        if cached is not None and cached[3] is resident:
+            retained_ok, retained_frozen = _freeze_option(cached[4])
+            if not (retained_ok and retained_frozen == cached[1]):
+                raise RuntimeError(
+                    "Named increment solver options changed while an external "
+                    "IncrementAssembly is active; reset the problem first"
+                )
 
     def _external_increment(self, solver, max_subiter, tol_nr):
         """Check a trial against the full constraint map and Fedoo's residual."""
@@ -2498,6 +2538,7 @@ class NonLinear(Problem):
             freezable, frozen_options = _freeze_option(options)
             cacheable_model = not _has_opaque(fingerprint)
             cached = self._named_increment_solver
+            cache_hit = False
             if (
                 cached is not None
                 and freezable
@@ -2506,11 +2547,15 @@ class NonLinear(Problem):
                 and cached[1] == frozen_options
                 and cached[2] == fingerprint
             ):
+                retained_ok, retained_frozen = _freeze_option(cached[4])
+                cache_hit = retained_ok and retained_frozen == cached[1]
+            if cache_hit:
                 increment_solver = cached[3]
                 reused_named = True
             else:
                 factory = _load_solver("fedoo.increment_solvers", solver_name)
-                resolved = factory(self, **options)
+                factory_options = _clone_plain_option(options) if freezable else options
+                resolved = factory(self, **factory_options)
                 if resolved is not None and not callable(resolved):
                     raise TypeError(
                         "An increment solver factory must return a callable or None"
@@ -2522,7 +2567,12 @@ class NonLinear(Problem):
                     )
                 increment_solver = resolved
                 if increment_solver is not None and freezable and cacheable_model:
-                    pending_cache = (solver_name, frozen_options, increment_solver)
+                    pending_cache = (
+                        solver_name,
+                        frozen_options,
+                        increment_solver,
+                        factory_options,
+                    )
                 else:
                     clear_cache = True
         elif increment_solver_options is not None:
@@ -2611,12 +2661,17 @@ class NonLinear(Problem):
             if resident is not None and self._active_increment_fingerprint is None:
                 self._active_increment_fingerprint = settled_fingerprint
             if pending_cache is not None:
-                self._named_increment_solver = (
-                    pending_cache[0],
-                    pending_cache[1],
-                    settled_fingerprint,
-                    pending_cache[2],
-                )
+                retained_ok, retained_frozen = _freeze_option(pending_cache[3])
+                if retained_ok and retained_frozen == pending_cache[1]:
+                    self._named_increment_solver = (
+                        pending_cache[0],
+                        pending_cache[1],
+                        settled_fingerprint,
+                        pending_cache[2],
+                        pending_cache[3],
+                    )
+                else:
+                    self._named_increment_solver = None
 
         restart = False  # bool to know if the iteration is another attempt
 

@@ -2194,3 +2194,212 @@ def test_class_level_callable_and_callable_dict_subclass_are_rejected(monkeypatc
         increment_solver_options={"cfg": FingerprintedDictOption(2)},
     )
     assert fp_settings == [1, 2]
+
+
+def test_modular_hardening_models_pass_two_stage_resident_solve():
+    import simcoon.modular as sm
+
+    fd.ModelingSpace("2Dplane")
+    mesh = fd.mesh.rectangle_mesh(3, 3, elm_type="tri3")
+    el = sm.IsotropicElasticity(210000.0, 0.3)
+    models = [
+        sm.ModularMaterial(
+            el,
+            [
+                sm.Plasticity(
+                    sigma_Y=250.0,
+                    isotropic_hardening=sm.LinearIsotropicHardening(1000.0),
+                )
+            ],
+        ),
+        sm.ModularMaterial(
+            el,
+            [
+                sm.Plasticity(
+                    sigma_Y=250.0,
+                    kinematic_hardening=sm.ChabocheHardening(
+                        terms=((5000.0, 50.0), (1000.0, 5.0))
+                    ),
+                )
+            ],
+        ),
+        sm.ModularMaterial(
+            el,
+            [
+                sm.Plasticity(
+                    sigma_Y=250.0,
+                    isotropic_hardening=sm.CombinedVoceHardening(
+                        terms=((100.0, 10.0), (50.0, 2.0))
+                    ),
+                )
+            ],
+        ),
+        sm.viscoelastic_model(210000.0, 0.3, [(50000.0, 0.3, 1e4, 1e4)]),
+    ]
+    for model in models:
+        pb_ref = fd.problem.NonLinear(
+            fd.Assembly.create(
+                fd.weakform.StressEquilibrium(
+                    fd.constitutivelaw.Simcoon.from_modular(model)
+                ),
+                mesh,
+                n_elm_gp=1,
+            )
+        )
+        pb_ref.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
+        pb_ref.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 5e-3)
+        pb_ref.set_solver("direct_scipy")
+        pb_ref.set_nr_criterion("Force")
+        pb_ref.nlsolve(t0=0.0, dt=0.5, tmax=0.5, update_dt=False, print_info=0)
+        sol1 = pb_ref.get_dof_solution().copy()
+        f1 = pb_ref.get_ext_forces().copy()
+        pb_ref.nlsolve(t0=0.5, dt=0.5, tmax=1.0, update_dt=False, print_info=0)
+        sol2 = pb_ref.get_dof_solution().copy()
+        f2 = pb_ref.get_ext_forces().copy()
+
+        class ModularResident(IncrementAssembly):
+            def __init__(self, pb, _s1=sol1, _f1=f1, _s2=sol2, _f2=f2):
+                super().__init__(pb)
+                self.stage = 0
+                self._data = ((_s1, _f1), (_s2, _f2))
+
+            def solve_trial(self, pb, limit, tolerance):
+                s, f = self._data[self.stage]
+                self.stage += 1
+                self.force = f
+                return s, 1
+
+            def internal_force(self):
+                return self.force
+
+            def accept(self, pb):
+                return {}
+
+        pb = fd.problem.NonLinear(
+            fd.Assembly.create(
+                fd.weakform.StressEquilibrium(
+                    fd.constitutivelaw.Simcoon.from_modular(model)
+                ),
+                mesh,
+                n_elm_gp=1,
+            )
+        )
+        pb.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
+        pb.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 5e-3)
+        pb.set_nr_criterion("Force")
+        res = ModularResident(pb)
+        pb.change_assembly(res, update=False)
+        pb.nlsolve(
+            t0=0.0,
+            dt=0.5,
+            tmax=0.5,
+            update_dt=False,
+            print_info=0,
+            increment_solver=res,
+        )
+        pb.nlsolve(
+            t0=0.5,
+            dt=0.5,
+            tmax=1.0,
+            update_dt=False,
+            print_info=0,
+            increment_solver=res,
+        )
+        np.testing.assert_allclose(pb.get_dof_solution(), sol2, atol=1e-12)
+
+
+def test_cached_named_solver_isolates_and_revalidates_retained_options(monkeypatch):
+    ref = plate()
+    exact = solve(ref)
+
+    # 1) Plain nested dict option: mutating the caller's dict after stage 1 must
+    # not corrupt the cached solver when stage 2 passes a fresh equivalent dict.
+    plain_observed = []
+    plain_factory_calls = []
+
+    def plain_factory(problem, **options):
+        plain_factory_calls.append(len(plain_factory_calls))
+        retained = options["cfg"]
+
+        def solver(p, m, t):
+            plain_observed.append(retained["precision"])
+            return p.t_fact * exact, 1
+
+        return solver
+
+    monkeypatch.setattr(
+        "fedoo.problem.non_linear._load_solver", lambda group, name: plain_factory
+    )
+    pb1 = plate()
+    caller_cfg = {"precision": "fp64"}
+    pb1.nlsolve(
+        t0=0.0,
+        dt=0.5,
+        tmax=0.5,
+        update_dt=False,
+        print_info=0,
+        increment_solver="plain_opt",
+        increment_solver_options={"cfg": caller_cfg},
+    )
+    caller_cfg["precision"] = "fp32"
+    pb1.nlsolve(
+        t0=0.5,
+        dt=0.5,
+        tmax=1.0,
+        update_dt=False,
+        print_info=0,
+        increment_solver="plain_opt",
+        increment_solver_options={"cfg": {"precision": "fp64"}},
+    )
+    assert len(plain_factory_calls) == 1
+    assert plain_observed == ["fp64", "fp64"]
+
+    # 2) Fingerprinted custom dict subclass: mutating the retained object after
+    # stage 1 invalidates the cache so a fresh fp64 request rebuilds cleanly.
+    class FingerprintedConfig(dict):
+        def __init__(self, precision):
+            super().__init__()
+            self.precision = precision
+
+        def configuration_fingerprint(self):
+            return (self.precision,)
+
+    fp_observed = []
+    fp_factory_calls = []
+
+    def fp_factory(problem, **options):
+        fp_factory_calls.append(len(fp_factory_calls))
+        retained = options["cfg"]
+
+        def solver(p, m, t):
+            fp_observed.append(retained.precision)
+            return p.t_fact * exact, 1
+
+        return solver
+
+    monkeypatch.setattr(
+        "fedoo.problem.non_linear._load_solver", lambda group, name: fp_factory
+    )
+    pb2 = plate()
+    opt1 = FingerprintedConfig("fp64")
+    pb2.nlsolve(
+        t0=0.0,
+        dt=0.5,
+        tmax=0.5,
+        update_dt=False,
+        print_info=0,
+        increment_solver="fp_opt",
+        increment_solver_options={"cfg": opt1},
+    )
+    opt1.precision = "fp32"
+    pb2.nlsolve(
+        t0=0.5,
+        dt=0.5,
+        tmax=1.0,
+        update_dt=False,
+        print_info=0,
+        increment_solver="fp_opt",
+        increment_solver_options={"cfg": FingerprintedConfig("fp64")},
+    )
+    assert len(fp_factory_calls) == 2
+    assert fp_observed == ["fp64", "fp64"]
