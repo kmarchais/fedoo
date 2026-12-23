@@ -180,3 +180,37 @@ def test_modular_finite_strain_requires_log_r_corotation():
     material._validate_kinematics(assembly)
     assembly.weakform.corate = "log_R_inc"
     material._validate_kinematics(assembly)
+
+
+def test_from_modular_uses_simcoon_metadata_when_available():
+    if not hasattr(modular.ModularMaterial, "props_label"):
+        pytest.skip("requires Simcoon with ModularMaterial metadata")
+    configuration = modular.ModularMaterial(
+        elasticity=modular.NeoHookeanElasticity(mu=0.5, kappa=1000.0),
+        mechanisms=[
+            modular.Plasticity(
+                sigma_Y=250.0,
+                isotropic_hardening=modular.JohnsonCookHardening(
+                    B=400.0,
+                    n=0.3,
+                    C=0.02,
+                    pdot0=1.0,
+                    m=1.1,
+                    T_ref=293.15,
+                    T_melt=1500.0,
+                ),
+            )
+        ],
+    )
+    material = fd.constitutivelaw.Simcoon.from_modular(configuration)
+    assert material.is_isotropic
+    assert material.props_label == configuration.props_label
+    assert material.statev_label == configuration.statev_label
+    assert "mechanism_0.pdot" in material.statev_label
+
+    assembly, problem = _initialized_assembly(material)
+    assembly.sv["DStrain"] = StrainTensorList(
+        np.array([[0.01], [-0.003], [-0.003], [0.0], [0.0], [0.0]])
+    )
+    material.update(assembly, problem)
+    assert np.isfinite(assembly.sv["Stress"].asarray()).all()

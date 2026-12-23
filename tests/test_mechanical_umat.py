@@ -305,3 +305,83 @@ def test_corate_on_law_deprecated():
     with pytest.warns(DeprecationWarning, match="ignored"):
         assert material.corate == "log"
     assert not hasattr(fd.constitutivelaw.ElasticIsotrop(1.0, 0.3), "corate")
+
+
+@pytest.mark.parametrize("law", ["ELISO", "MODUL"])
+def test_simcoon_uses_only_the_selected_material_provider(law):
+    import simcoon
+
+    calls = []
+
+    def external(name, *args, **kwargs):
+        calls.append((name, kwargs["start"], kwargs["corate"]))
+        return simcoon.umat(name, *args, **kwargs)
+
+    problem = SimpleNamespace(time=0.0, dtime=0.1)
+    for provider in (external, None):
+        if law == "MODUL":
+            config = simcoon.modular.elastic_model(E=70000.0, nu=0.3)
+            material = fd.constitutivelaw.Simcoon.from_modular(config, umat=provider)
+        else:
+            material = fd.constitutivelaw.Simcoon(
+                law, [70000.0, 0.3, 0.0], umat=provider
+            )
+        assembly = _assembly()
+        material.initialize(assembly, problem)
+        assembly.sv["Strain"] = StrainTensorList(np.zeros((6, 1)))
+        assembly.sv["Stress"] = StressTensorList(np.zeros((6, 1)))
+        assembly.sv_start = dict(assembly.sv)
+        material.update(assembly, problem)
+    assert calls == [(law, True, 3), (law, False, 3)]
+
+
+def test_simcoon_resolves_named_umat_backend_and_exposes_metadata(monkeypatch):
+    import simcoon
+
+    calls = []
+
+    def provider(name, *args, **kwargs):
+        calls.append(name)
+        return simcoon.umat(name, *args, **kwargs)
+
+    provider.__simcoon_backend__ = {
+        "name": "example_gpu",
+        "standard_umats": ("EPICP",),
+        "devices": ("cuda",),
+    }
+
+    monkeypatch.setattr(
+        simcoon,
+        "get_umat",
+        lambda name: provider if name == "example_gpu" else simcoon.umat,
+        raising=False,
+    )
+
+    material = fd.constitutivelaw.Simcoon(
+        "EPICP", [70000.0, 0.3, 0.0, 250.0, 1000.0, 1.0], umat="example_gpu"
+    )
+    assert material.umat is provider
+
+    if hasattr(simcoon, "is_standard_umat_provider"):
+        assert material.uses_standard_umat
+        assert material.umat_backend_info.name == "example_gpu"
+        other = fd.constitutivelaw.Simcoon(
+            "ELISO", [70000.0, 0.3, 0.0], umat="example_gpu"
+        )
+        assert not other.uses_standard_umat
+
+    native = fd.constitutivelaw.Simcoon("ELISO", [70000.0, 0.3, 0.0])
+    assert native.uses_standard_umat
+    assert native.umat_backend_info is None
+
+    custom = fd.constitutivelaw.Simcoon(
+        "ELISO", [70000.0, 0.3, 0.0], umat=lambda *a, **kw: simcoon.umat(*a, **kw)
+    )
+    assert not custom.uses_standard_umat
+
+    with pytest.raises(TypeError, match="callable, backend name or None"):
+        fd.constitutivelaw.Simcoon("ELISO", [70000.0, 0.3, 0.0], umat=123)
+
+    monkeypatch.delattr(simcoon, "get_umat", raising=False)
+    with pytest.raises(RuntimeError, match="simcoon.get_umat"):
+        fd.constitutivelaw.Simcoon("ELISO", [70000.0, 0.3, 0.0], umat="example_gpu")

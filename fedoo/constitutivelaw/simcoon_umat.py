@@ -61,6 +61,10 @@ class Simcoon(MechanicalUMAT):
         got the continuum tangent of that integrator.
     name : str
         The name of the constitutive law
+    umat : callable or str, optional
+        Batch evaluator with the signature of ``simcoon.umat``, or a backend
+        name resolved once through :func:`simcoon.get_umat`. By default each
+        material update uses Simcoon's native evaluator.
     ncp : {"fischer_burmeister", "min"}, default="fischer_burmeister"
         Complementarity function of the local return mapping, forwarded to
         :func:`simcoon.umat`. ``"min"`` is the classic step on a single
@@ -100,7 +104,7 @@ class Simcoon(MechanicalUMAT):
 
     The regular constructor is
     ``Simcoon(umat_name, props, tangent_mode=None, name="", *, ncp=...,
-    integrator=...)``. ``name`` is the fourth positional argument: scripts
+    integrator=..., umat=None)``. ``name`` is the fourth positional argument: scripts
     written for the historical ``Simcoon(umat_name, props, name)`` order must
     pass it as ``name=...``.
 
@@ -196,6 +200,39 @@ class Simcoon(MechanicalUMAT):
         "SWANH",
     }
 
+    @staticmethod
+    def _resolve_umat(umat):
+        if umat is None or callable(umat):
+            return umat
+        if isinstance(umat, str):
+            resolver = getattr(sim, "get_umat", None)
+            if resolver is None:
+                raise RuntimeError(
+                    "Named Simcoon UMAT backends require simcoon.get_umat"
+                )
+            return resolver(umat)
+        raise TypeError("umat must be a callable, backend name or None")
+
+    @property
+    def umat_backend_info(self):
+        """Return optional capability metadata for the configured UMAT provider."""
+        if self.umat is None:
+            return None
+        inspect_backend = getattr(sim, "umat_backend_info", None)
+        return inspect_backend(self.umat) if inspect_backend is not None else None
+
+    @property
+    def uses_standard_umat(self):
+        """Whether ``self.umat`` implements standard Simcoon semantics for ``umat_name``.
+
+        External solvers still check material options such as ``tangent_mode``,
+        ``integrator``, ``ncp`` and property shapes before substituting a device kernel.
+        """
+        if self.umat is None or self.umat is sim.umat:
+            return True
+        check = getattr(sim, "is_standard_umat_provider", None)
+        return bool(check(self.umat, self.umat_name)) if check is not None else False
+
     @classmethod
     def from_modular(
         cls,
@@ -205,6 +242,7 @@ class Simcoon(MechanicalUMAT):
         *,
         ncp="fischer_burmeister",
         integrator=None,
+        umat=None,
     ):
         """Build a Simcoon law from a modular material configuration.
 
@@ -219,6 +257,8 @@ class Simcoon(MechanicalUMAT):
             chosen by the nonlinear solver. See :class:`Simcoon`.
         name : str, optional
             Fedoo constitutive-law registration name.
+        umat : callable or str, optional
+            Batch evaluator or backend name for the MODUL law. See :class:`Simcoon`.
         ncp, integrator : str, optional
             Complementarity function and local integrator of the return
             mapping. See :class:`Simcoon`.
@@ -246,15 +286,29 @@ class Simcoon(MechanicalUMAT):
                 "modular_material must be a simcoon.modular.ModularMaterial"
             )
 
-        props_label, statev_label = cls._get_modular_labels(modular_material, modular)
+        if hasattr(modular_material, "props_label") and hasattr(
+            modular_material, "statev_label"
+        ):
+            props_label = dict(modular_material.props_label)
+            statev_label = dict(modular_material.statev_label)
+        else:
+            props_label, statev_label = cls._get_modular_labels(
+                modular_material, modular
+            )
+        is_isotropic = (
+            bool(modular_material.is_isotropic)
+            if hasattr(modular_material, "is_isotropic")
+            else cls._is_modular_isotropic(modular_material, modular)
+        )
         material = cls.__new__(cls)
         MechanicalUMAT.__init__(
             material,
+            umat=cls._resolve_umat(umat),
             props=modular_material.props,
             n_statev=modular_material.nstatev,
             props_label=props_label,
             statev_label=statev_label,
-            is_isotropic=cls._is_modular_isotropic(modular_material, modular),
+            is_isotropic=is_isotropic,
             tangent_mode=cls._default_tangent_mode(tangent_mode, integrator),
             name=name,
         )
@@ -512,11 +566,13 @@ class Simcoon(MechanicalUMAT):
         *,
         ncp="fischer_burmeister",
         integrator=None,
+        umat=None,
     ):
         # props is a nparray containing all the material variables
         # nstatev is a nparray containing all the material variables
         MechanicalUMAT.__init__(
             self,
+            umat=self._resolve_umat(umat),
             props=props,
             tangent_mode=self._default_tangent_mode(tangent_mode, integrator),
             name=name,
@@ -1385,7 +1441,8 @@ class Simcoon(MechanicalUMAT):
         else:
             kinematic_form = {"corate": _CORATE_CODES[corate]}
         try:
-            return sim.umat(
+            evaluate = sim.umat if self.umat is None else self.umat
+            return evaluate(
                 self.umat_name,
                 *args,
                 **kinematic_form,
