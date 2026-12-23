@@ -123,9 +123,17 @@ def _snapshot_object_state(obj, seen, depth):
             slots = getattr(cls, "__slots__", ())
             if isinstance(slots, str):
                 slots = (slots,)
+            prefix = cls.__name__.lstrip("_")
             for slot in slots:
-                if slot not in ("__dict__", "__weakref__") and slot not in skip:
-                    slot_names.add(slot)
+                if slot in ("__dict__", "__weakref__"):
+                    continue
+                attr = (
+                    f"_{prefix}{slot}"
+                    if slot.startswith("__") and not slot.endswith("__") and prefix
+                    else slot
+                )
+                if attr not in skip:
+                    slot_names.add(attr)
         for slot in slot_names:
             try:
                 val = getattr(obj, slot)
@@ -231,6 +239,36 @@ def _snapshot_attr(value, _seen=None, _depth=0):
             _snapshot_object_state(bound_self, seen, _depth + 1),
             _snapshot_attr(bound_func, seen, _depth + 1),
         )
+    if isinstance(value, types.FunctionType):
+        seen = set() if _seen is None else _seen
+        obj_id = id(value)
+        if obj_id in seen:
+            return ("cycle", obj_id)
+        seen.add(obj_id)
+        try:
+            cells = None
+            if value.__closure__ is not None:
+                cell_items = []
+                for cell in value.__closure__:
+                    try:
+                        cell_items.append(
+                            _snapshot_attr(cell.cell_contents, seen, _depth + 1)
+                        )
+                    except ValueError:
+                        cell_items.append(("empty_cell",))
+                cells = tuple(cell_items)
+            return (
+                types.FunctionType,
+                obj_id,
+                cells,
+                _snapshot_attr(value.__defaults__, seen, _depth + 1),
+                _snapshot_attr(value.__kwdefaults__, seen, _depth + 1),
+                _snapshot_attr(value.__dict__, seen, _depth + 1)
+                if value.__dict__
+                else None,
+            )
+        finally:
+            seen.remove(obj_id)
     closure = getattr(value, "__closure__", None)
     if closure is not None:
         seen = set() if _seen is None else _seen
@@ -1845,6 +1883,7 @@ class NonLinear(Problem):
                     _snapshot_attr(getattr(leaf, "n_elm_gp", None)),
                     _snapshot_attr(getattr(leaf, "mesh_change", None)),
                     _snapshot_attr(getattr(leaf, "mat_lumping", None)),
+                    _snapshot_attr(getattr(leaf, "_initial_statev_components", None)),
                     tuple(wf_snapshots),
                 )
             )
@@ -1905,6 +1944,10 @@ class NonLinear(Problem):
             raise ValueError("Invalid external iteration count")
         if total is None:
             return False, count, np.inf
+        if isinstance(total, np.ma.MaskedArray):
+            raise ValueError(
+                "Invalid external displacement: masked arrays are not allowed"
+            )
         total = np.asarray(total)
         if (
             total.shape != (self.n_dof,)

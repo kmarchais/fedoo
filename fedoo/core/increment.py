@@ -3,6 +3,7 @@
 from collections import UserDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+import hashlib
 
 import numpy as np
 
@@ -210,6 +211,36 @@ class IncrementAssembly(AssemblyBase):
                 "IncrementAssembly subclasses must override accept(), not commit()"
             )
 
+    @staticmethod
+    def _capture_initial_state(source, problem):
+        comps = frozenset(getattr(source, "_initial_statev_components", ()) or ())
+        sv_items = []
+        for key, value in sorted(source.sv.items()):
+            if isinstance(value, FieldLoader):
+                sv_items.append((key, "loader", id(value)))
+            else:
+                arr = np.asarray(value)
+                if arr.dtype.hasobject:
+                    sv_items.append((key, arr.shape, str(arr.dtype), id(value)))
+                else:
+                    buf = memoryview(np.ascontiguousarray(arr).ravel()).cast("B")
+                    sv_items.append(
+                        (
+                            key,
+                            arr.shape,
+                            str(arr.dtype),
+                            hashlib.blake2b(buf, digest_size=16).digest(),
+                        )
+                    )
+        u = np.asarray(problem.get_dof_solution())
+        u_buf = memoryview(np.ascontiguousarray(u).ravel()).cast("B")
+        u_hash = (
+            u.shape,
+            str(u.dtype),
+            hashlib.blake2b(u_buf, digest_size=16).digest(),
+        )
+        return (comps, tuple(sv_items), u_hash)
+
     def __init__(self, problem):
         self.problem = problem
         self.source = (
@@ -225,6 +256,7 @@ class IncrementAssembly(AssemblyBase):
         self._reset_epoch = getattr(problem, "_reset_epoch", 0)
         self._expected_iter = getattr(problem, "_NonLinear__iter", 0)
         self._used = False
+        self._initial_state = self._capture_initial_state(self.source, problem)
         self._model_fingerprint = (
             problem._model_fingerprint(self.source)
             if hasattr(problem, "_model_fingerprint")
@@ -236,6 +268,11 @@ class IncrementAssembly(AssemblyBase):
 
     def initialize(self, pb):
         a = self.source
+        if self._capture_initial_state(a, pb) != self._initial_state:
+            raise RuntimeError(
+                "Initial material or displacement state changed after "
+                "IncrementAssembly installation; reset the problem first"
+            )
         a.weakform.initialize(a, pb)
         a.sv.pop("DispGradient", None)
         for label, component in getattr(
@@ -257,6 +294,10 @@ class IncrementAssembly(AssemblyBase):
             self._trial_displacement = None
             self.pending = False
             return None, count
+        if isinstance(displacement, np.ma.MaskedArray):
+            raise ValueError(
+                "Invalid external displacement: masked arrays are not allowed"
+            )
         trial = np.asarray(displacement)
         if (
             trial.shape != (pb.n_dof,)
@@ -279,7 +320,12 @@ class IncrementAssembly(AssemblyBase):
     def update(self, pb, compute="all"):
         if not self.pending or compute != "vector":
             raise RuntimeError("The external solver supports vector updates only")
-        raw = np.asarray(self.internal_force())
+        force_raw = self.internal_force()
+        if isinstance(force_raw, np.ma.MaskedArray):
+            raise ValueError(
+                "Invalid trial internal forces: masked arrays are not allowed"
+            )
+        raw = np.asarray(force_raw)
         if raw.shape != self.committed.shape or raw.dtype.kind not in "fi":
             raise ValueError("Invalid trial internal forces")
         forces = np.asarray(raw, dtype=np.float64)

@@ -1363,3 +1363,160 @@ def test_host_only_solve_and_fingerprint_handle_structured_and_longdouble_scalar
     law.E = np.longdouble(2e3)
     fp2 = pb_host._model_fingerprint()
     assert isinstance(fp1, tuple) and fp1 != fp2
+
+
+def test_initial_statev_after_resident_install_is_rejected():
+    fd.ModelingSpace("2Dplane")
+    mesh = fd.mesh.rectangle_mesh(3, 3, elm_type="tri3")
+    props = np.array([210000.0, 0.3, 0.0, 250.0, 1000.0, 1.0])
+    law = fd.constitutivelaw.Simcoon("EPICP", props, tangent_mode=2)
+    asm = fd.Assembly.create(fd.weakform.StressEquilibrium(law), mesh, n_elm_gp=1)
+    pb = fd.problem.NonLinear(asm)
+    pb.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
+    pb.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 1e-4)
+    pb.set_nr_criterion("Force")
+
+    class DummyResident(IncrementAssembly):
+        def solve_trial(self, pb, limit, tolerance):
+            return np.zeros(pb.n_dof), 1
+
+        def internal_force(self):
+            return np.zeros(self.problem.n_dof)
+
+        def accept(self, pb):
+            return {}
+
+    res = DummyResident(pb)
+    pb.change_assembly(res, update=False)
+    law.set_initial_statev(asm, "P", 0.125)
+    with pytest.raises(RuntimeError, match="configuration changed|Initial material"):
+        pb.nlsolve(
+            dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res
+        )
+
+    # Direct pre-initialization sv mutation without _initial_statev_components is also caught.
+    pb2 = plate()
+    res2 = DummyResident(pb2)
+    pb2.change_assembly(res2, update=False)
+    pb2.assembly.source.sv["Stress"] = np.ones((6, pb2.assembly.source.n_gauss_points))
+    with pytest.raises(RuntimeError, match="Initial material"):
+        pb2.nlsolve(
+            dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res2
+        )
+
+
+def test_mutable_function_defaults_and_private_slots_detected():
+    ref = plate()
+    solution = solve(ref)
+    force = ref.get_ext_forces().copy()
+    TrackedResident = _tracked_resident_class(solution, force)
+
+    # 1) Mutable positional default argument on hardening function.
+    state = [100.0]
+
+    def harden_def(p, h=state):
+        return h[0] * np.asarray(p)
+
+    def dharden_def(p, *, h=state):
+        return np.full_like(np.asarray(p, dtype=float), h[0])
+
+    fd.ModelingSpace("2Dplane")
+    mesh1 = fd.mesh.rectangle_mesh(3, 3, elm_type="tri3")
+    ep1 = fd.constitutivelaw.ElastoPlasticity(1e3, 0.3, 10.0)
+    ep1.set_hardening_function(
+        "user", hardening_function=harden_def, hardening_function_derivative=dharden_def
+    )
+    pb1 = fd.problem.NonLinear(
+        fd.Assembly.create(fd.weakform.StressEquilibrium(ep1), mesh1, n_elm_gp=1)
+    )
+    pb1.bc.add("Dirichlet", mesh1.node_sets["left"], "Disp", 0.0)
+    pb1.bc.add("Dirichlet", mesh1.node_sets["right"], "DispX", 1e-2)
+    pb1.set_nr_criterion("Force")
+    res1 = TrackedResident(pb1)
+    pb1.change_assembly(res1, update=False)
+    state[0] = 1000.0
+    with pytest.raises(RuntimeError, match="configuration changed"):
+        pb1.nlsolve(
+            dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res1
+        )
+
+    # 2) Name-mangled private __slots__ on bound-method hardening object.
+    class PrivateSlottedHardening:
+        __slots__ = ("__modulus",)
+
+        def __init__(self, modulus):
+            self.__modulus = modulus
+
+        def set_modulus(self, modulus):
+            self.__modulus = modulus
+
+        def value(self, p):
+            return self.__modulus * np.asarray(p)
+
+        def deriv(self, p):
+            return np.full_like(np.asarray(p, dtype=float), self.__modulus)
+
+    mesh2 = fd.mesh.rectangle_mesh(3, 3, elm_type="tri3")
+    ep2 = fd.constitutivelaw.ElastoPlasticity(1e3, 0.3, 10.0)
+    slotted = PrivateSlottedHardening(100.0)
+    ep2.set_hardening_function(
+        "user",
+        hardening_function=slotted.value,
+        hardening_function_derivative=slotted.deriv,
+    )
+    pb2 = fd.problem.NonLinear(
+        fd.Assembly.create(fd.weakform.StressEquilibrium(ep2), mesh2, n_elm_gp=1)
+    )
+    pb2.bc.add("Dirichlet", mesh2.node_sets["left"], "Disp", 0.0)
+    pb2.bc.add("Dirichlet", mesh2.node_sets["right"], "DispX", 1e-2)
+    pb2.set_nr_criterion("Force")
+    res2 = TrackedResident(pb2)
+    pb2.change_assembly(res2, update=False)
+    slotted.set_modulus(1000.0)
+    with pytest.raises(RuntimeError, match="configuration changed"):
+        pb2.nlsolve(
+            dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res2
+        )
+
+
+def test_masked_trial_internal_forces_and_displacement_are_rejected():
+    ref = plate()
+    solution = solve(ref)
+
+    class MaskedForceResident(IncrementAssembly):
+        def solve_trial(self, pb, limit, tolerance):
+            _, _, predictor = displacement_data(pb)
+            wrong = predictor.copy()
+            wrong[pb._dof_free] = 123.0
+            return wrong, 1
+
+        def internal_force(self):
+            data = np.zeros(self.problem.n_dof)
+            data[self.problem._dof_slave] = 1.0
+            mask = np.zeros(self.problem.n_dof, dtype=bool)
+            mask[self.problem._dof_free] = True
+            return np.ma.MaskedArray(data, mask=mask)
+
+        def accept(self, pb):
+            return {}
+
+    pb = plate()
+    res = MaskedForceResident(pb)
+    pb.change_assembly(res, update=False)
+    with pytest.raises(ValueError, match="masked"):
+        pb.nlsolve(
+            dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res
+        )
+    assert not res.pending
+
+    # Masked trial displacement is also rejected.
+    pb2 = plate()
+    masked_u = np.ma.MaskedArray(solution.copy(), mask=np.zeros(pb2.n_dof, dtype=bool))
+    with pytest.raises(ValueError, match="masked"):
+        pb2.nlsolve(
+            dt=1.0,
+            tmax=1.0,
+            update_dt=False,
+            print_info=0,
+            increment_solver=lambda p, m, t: (masked_u, 1),
+        )

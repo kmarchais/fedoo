@@ -129,6 +129,20 @@ def test_unsupported_element_families_are_rejected_with_value_error():
         element_operators("lin2", np.array([[0.0], [1.0]]), [[0, 1]], 2)
     with pytest.raises(ValueError, match="Unsupported element type"):
         element_operators("wed6", get_element("wed6")().xi_nd, [[0, 1, 2, 3, 4, 5]], 6)
+    with pytest.raises(ValueError, match="Unsupported element type"):
+        element_operators(
+            "tri3bubble",
+            np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [5.0, 0.0]]),
+            [[0, 1, 2, 3]],
+            3,
+        )
+    with pytest.raises(ValueError, match="Masked"):
+        element_operators(
+            "tri3",
+            np.ma.MaskedArray([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]),
+            [[0, 1, 2]],
+            1,
+        )
 
 
 @pytest.mark.parametrize("kind", ["tri3", "tri3r"])

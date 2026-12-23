@@ -6,25 +6,32 @@ import math
 import numpy as np
 
 from .element_list import get_default_n_gp, get_element
-from .hexahedron import Hex8, Hex20
-from .quadrangle import Quad4, Quad8, Quad9
-from .tetrahedron import Tet4, Tet10
-from .triangle import Tri3, Tri3r, Tri6
+from .hexahedron import Hex8, Hex8r, Hex20, Hex20r
+from .quadrangle import Quad4, Quad4r, Quad8, Quad9
+from .tetrahedron import Tet4, Tet4r, Tet10, Tet10r
+from .triangle import Tri3, Tri3r, Tri6, Tri6r
 
-# Exact polynomial degree of det J for each verified continuum element family:
-#   ("const", 0): constant Jacobian (Tri3, Tet4)
-#   ("tensor", deg): tensor-product Bernstein check on [-1, 1]^ndim
-#   ("simplex", deg): barycentric simplex Bernstein check
+# Exact verified element classes mapped to (geometry_cls, family, det_J_degree):
+#   "const": constant Jacobian (Tri3, Tet4)
+#   "tensor": tensor-product Bernstein check on [-1, 1]^ndim
+#   "simplex": barycentric simplex Bernstein check
 _VERIFIED_ELEMENTS = {
-    Tri3: ("const", 0),
-    Tet4: ("const", 0),
-    Quad4: ("tensor", 1),
-    Quad8: ("tensor", 3),
-    Quad9: ("tensor", 3),
-    Hex8: ("tensor", 2),
-    Hex20: ("tensor", 5),
-    Tri6: ("simplex", 2),
-    Tet10: ("simplex", 3),
+    Tri3: (Tri3, "const", 0),
+    Tri3r: (Tri3, "const", 0),
+    Tet4: (Tet4, "const", 0),
+    Tet4r: (Tet4, "const", 0),
+    Quad4: (Quad4, "tensor", 1),
+    Quad4r: (Quad4, "tensor", 1),
+    Quad8: (Quad8, "tensor", 3),
+    Quad9: (Quad9, "tensor", 3),
+    Hex8: (Hex8, "tensor", 2),
+    Hex8r: (Hex8, "tensor", 2),
+    Hex20: (Hex20, "tensor", 5),
+    Hex20r: (Hex20, "tensor", 5),
+    Tri6: (Tri6, "simplex", 2),
+    Tri6r: (Tri6, "simplex", 2),
+    Tet10: (Tet10, "simplex", 3),
+    Tet10r: (Tet10, "simplex", 3),
 }
 
 
@@ -228,11 +235,12 @@ def element_operators(elm_type, nodes, elements, n_elm_gp=None):
     if n_elm_gp is None:
         n_elm_gp = get_default_n_gp(elm_type)
     rule = get_element(elm_type)(n_elm_gp)
-    geom_cls = next(
-        (cls for cls in type(rule).__mro__ if cls in _VERIFIED_ELEMENTS), None
-    )
-    if geom_cls is None:
+    spec = _VERIFIED_ELEMENTS.get(type(rule))
+    if spec is None:
         raise ValueError(f"Unsupported element type {elm_type!r} for element_operators")
+    geom_cls, family, deg = spec
+    if isinstance(nodes, np.ma.MaskedArray) or isinstance(elements, np.ma.MaskedArray):
+        raise ValueError("Masked arrays are not supported")
     coordinates = np.asarray(nodes, dtype=float)
     cells = np.asarray(elements)
     if (
@@ -263,7 +271,6 @@ def element_operators(elm_type, nodes, elements, n_elm_gp=None):
     except np.linalg.LinAlgError as error:
         raise ValueError("Singular element Jacobian") from error
     signed_det = np.linalg.det(rule.jacobian_matrix)
-    family, deg = _VERIFIED_ELEMENTS[geom_cls]
     if family == "tensor":
         if not _tensor_jacobian_valid(geom_cls, elem_coords, coordinates.shape[1], deg):
             raise ValueError("Invalid element Jacobian")
