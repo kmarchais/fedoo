@@ -32,3 +32,22 @@ def test_merge_cycle_leaves_mesh_intact():
     with pytest.raises(ValueError, match="Circular"):
         mesh.merge_nodes(np.array([[3, 4], [4, 3]]))
     assert mesh.n_nodes == 6
+
+
+@pytest.mark.parametrize(
+    "couples, match",
+    [
+        ([[1, 3], [2, 3]], "Duplicate"),
+        ([[1, -1]], "out of range"),
+        ([[-1, 3]], "out of range"),
+        ([[1, 99]], "out of range"),
+    ],
+)
+def test_invalid_merge_couples_raise_value_error_without_mutating(couples, match):
+    mesh = make_mesh()
+    before_nodes = mesh.nodes.copy()
+    before_elements = mesh.elements.copy()
+    with pytest.raises(ValueError, match=match):
+        mesh.merge_nodes(np.array(couples))
+    np.testing.assert_array_equal(mesh.nodes, before_nodes)
+    np.testing.assert_array_equal(mesh.elements, before_elements)

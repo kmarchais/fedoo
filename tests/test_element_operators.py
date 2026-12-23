@@ -48,6 +48,17 @@ def test_orientation_and_bad_connectivity():
         element_operators("tet4", get_element("tet4")().xi_nd, [[1, 0, 2, 3]])
 
 
+def test_folded_quad_is_rejected_while_clockwise_quad_succeeds():
+    folded = np.array([[0.0, 0.0], [1.0, 1.0], [0.0, 1.0], [1.0, 0.0]])
+    with pytest.raises(ValueError, match="Jacobian"):
+        element_operators("quad4", folded, [[0, 1, 2, 3]])
+
+    cw = np.array([[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]])
+    grad, weights = element_operators("quad4", cw, [[0, 1, 2, 3]])
+    np.testing.assert_allclose(weights.sum(), 1.0, atol=1e-14)
+    np.testing.assert_allclose(grad[:, 0] @ cw, np.broadcast_to(np.eye(2), (4, 2, 2)))
+
+
 @pytest.mark.parametrize("kind", ["tri3", "tri3r"])
 def test_constant_triangle_gradients_match_full_quadrature(kind):
     nodes = np.array([[0.3, -1.5], [2, 1], [1, 4], [3, 5]])

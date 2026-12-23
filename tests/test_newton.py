@@ -98,3 +98,43 @@ def test_bad_reduction_cannot_be_accepted(value):
     assert force_error(value, 1, float) == (inf, inf)
     assert force_error(0.0, value, float) == (inf, inf)
     assert run((True, 0.0, value), unexpected, unexpected) == (False, 0, inf)
+    assert run((True, value, 1.0), unexpected, unexpected) == (False, 0, inf)
+
+
+def test_predictor_backtracks_when_first_error_is_nonfinite():
+    steps = []
+
+    def evaluate(step):
+        steps.append(step)
+        if step == 1.0:
+            return True, nan, 1.0
+        return True, 0.0, 1.0
+
+    assert run(None, unexpected, evaluate, limit=1) == (True, 1, 0.0)
+    assert steps == [1.0, 0.5]
+
+
+def test_line_search_recovers_after_invalid_step_inside_secant_bracket():
+    steps = []
+    work_value = [10.0]
+
+    def evaluate(step):
+        steps.append(step)
+        if step == 1.0:
+            work_value[0] = -10.0
+            return True, 2.0, 1.0
+        if len(steps) == 2:
+            # Interpolated midpoint inside bracket reports an invalid evaluation.
+            return False, inf, 1.0
+        work_value[0] = 0.0
+        return True, 0.0, 1.0
+
+    result = run(
+        (True, 1.0, 1.0),
+        lambda *_: None,
+        evaluate,
+        work=lambda: work_value[0],
+        limit=1,
+    )
+    assert result == (True, 1, 0.0)
+    assert steps == [1.0, 0.5, 0.25]

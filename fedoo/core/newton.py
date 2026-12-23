@@ -32,6 +32,10 @@ _FULL_STEP_LIMIT = 0.99
 _SECANT_LIMIT = 1.05
 
 
+def _is_valid(valid: bool, error: float, scale: float) -> bool:
+    return bool(valid) and isfinite(error) and error >= 0.0 and 0.0 < scale < inf
+
+
 def solve_equilibrium(
     initial: tuple[bool, float, float] | None,
     correct: Callable[[int, float, float], None],
@@ -62,11 +66,11 @@ def solve_equilibrium(
         count = 1
         for attempt in range(MAX_BACKTRACKS + 1):
             valid, error, scale = evaluate(0.5**attempt)
-            if valid:
+            if _is_valid(valid, error, scale):
                 break
     else:
         valid, error, scale = initial
-    while valid and isfinite(error) and 0 < scale < inf:
+    while _is_valid(valid, error, scale):
         if not linearized and error <= tolerance:
             return True, count, error
         if count >= limit:
@@ -104,7 +108,7 @@ def _search_direction(
     valid, error, scale = False, inf, inf
     for attempt in range(MAX_BACKTRACKS + 1):
         valid, error, scale = evaluate(step)
-        valid = valid and isfinite(error) and 0 < scale < inf
+        valid = _is_valid(valid, error, scale)
         if valid and error <= tolerance:
             return True, error, scale
         if valid and error < best_error:

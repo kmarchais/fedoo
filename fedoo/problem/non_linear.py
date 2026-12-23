@@ -66,6 +66,7 @@ class NonLinear(Problem):
         )
         self._t_fact_inc = None  # frozen t_fact for the current increment
         self._force_elastic_next_iter = False  # flag to force the use of elastic matrix
+        self._named_increment_solver = None
 
         self.__assembly = assembly
         super().__init__(A, B, D, assembly.mesh, name, assembly.space)
@@ -447,6 +448,7 @@ class NonLinear(Problem):
 
         self._err0 = self.nr_parameters["err0"]  # initial error for NR error estimation
         self._t_fact_inc = None
+        self._named_increment_solver = None
         self.t0 = 0
         self.tmax = 1
         self.__iter = 0
@@ -460,6 +462,11 @@ class NonLinear(Problem):
 
         self.__assembly = assembling
         self._time_integrators_compiled = False
+        if (
+            self._named_increment_solver is not None
+            and self._named_increment_solver[2] is not assembling
+        ):
+            self._named_increment_solver = None
         if update:
             self.update()
 
@@ -687,16 +694,27 @@ class NonLinear(Problem):
                 if errors is not None:
                     self.nr_errors = errors
                     return float(np.max(list(errors.values())))
-                # Reevaluate the current force scale at each Newton iteration.
-                err0 = np.linalg.norm(
-                    self.get_ext_forces(include_mpc=False),
-                    norm_type,
+                # Reevaluate the current force scale at each Newton iteration in FP64.
+                err0 = float(
+                    np.linalg.norm(
+                        np.asarray(
+                            self.get_ext_forces(include_mpc=False), dtype=np.float64
+                        ),
+                        norm_type,
+                    )
                 )
                 if err0 == 0:
-                    err0 = 1
+                    err0 = 1.0
             else:
-                err0 = self._err0
-            return np.linalg.norm(self._get_free_dof_residual(), norm_type) / err0
+                err0 = float(self._err0)
+                if not np.isfinite(err0) or err0 <= 0:
+                    raise ValueError("Force reference err0 must be finite and positive")
+            if not np.isfinite(err0) or err0 <= 0:
+                return np.inf
+            residual = np.asarray(self._get_free_dof_residual(), dtype=np.float64)
+            if not np.isfinite(residual).all():
+                return np.inf
+            return float(np.linalg.norm(residual, norm_type) / err0)
         else:  # self.nr_parameters['criterion'] == 'Work': work criterion
             # initialize the value of self._err0
             if self._err0 is None:
@@ -1514,6 +1532,23 @@ class NonLinear(Problem):
                 "increment_solver requires a static Force problem without "
                 "line search, step filters or evolving constraints"
             )
+        err0 = self.nr_parameters["err0"]
+        if err0 is not None:
+            try:
+                value = float(err0)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    "Force reference err0 must be finite and positive"
+                ) from exc
+            if not np.isfinite(value) or value <= 0:
+                raise ValueError("Force reference err0 must be finite and positive")
+
+    @staticmethod
+    def _same_solver_options(left, right):
+        try:
+            return bool(left == right)
+        except Exception:
+            return False
 
     def _external_increment(self, solver, max_subiter, tol_nr):
         """Check a trial against the full constraint map and Fedoo's residual."""
@@ -1554,7 +1589,7 @@ class NonLinear(Problem):
         except InvalidKinematicStateError:
             return False, count, np.inf
         error = self.compute_nr_error()
-        return np.isfinite(error) and error <= tol_nr, count, error
+        return np.isfinite(error) and 0.0 <= error <= tol_nr, count, error
 
     def nlsolve(
         self,
@@ -1728,16 +1763,41 @@ class NonLinear(Problem):
             next_time = self.tmax  # next_time is the next exact time where the algorithm have to stop for output purpose
 
         if isinstance(increment_solver, str):
-            factory = _load_solver("fedoo.increment_solvers", increment_solver.lower())
-            increment_solver = factory(self, **(increment_solver_options or {}))
-            if increment_solver is not None and not callable(increment_solver):
-                raise TypeError(
-                    "An increment solver factory must return a callable or None"
-                )
+            solver_name = increment_solver.lower()
+            options = dict(increment_solver_options or {})
+            cached = self._named_increment_solver
+            if (
+                cached is not None
+                and cached[0] == solver_name
+                and self._same_solver_options(cached[1], options)
+            ):
+                increment_solver = cached[2]
+            else:
+                factory = _load_solver("fedoo.increment_solvers", solver_name)
+                increment_solver = factory(self, **options)
+                if increment_solver is not None and not callable(increment_solver):
+                    raise TypeError(
+                        "An increment solver factory must return a callable or None"
+                    )
+                if increment_solver is not None:
+                    self._named_increment_solver = (
+                        solver_name,
+                        options,
+                        increment_solver,
+                    )
         elif increment_solver_options is not None:
             raise TypeError(
                 "increment_solver_options requires a named increment_solver"
             )
+
+        if increment_solver is None:
+            from fedoo.core.increment import IncrementAssembly
+
+            if isinstance(self.__assembly, IncrementAssembly):
+                raise RuntimeError(
+                    "Cannot run host iterations while an external IncrementAssembly "
+                    "is active; pass the active increment_solver or reset the problem first"
+                )
 
         commit = rollback = None
         if increment_solver is not None:

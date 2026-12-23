@@ -58,12 +58,15 @@ def element_operators(elm_type, nodes, elements, n_elm_gp=None):
         rule.compute_jacobian_with_inverse(coordinates[cells])
     except np.linalg.LinAlgError as error:
         raise ValueError("Singular element Jacobian") from error
+    signed_det = np.linalg.det(rule.jacobian_matrix)
     if (
         not np.isfinite(rule.detJ).all()
-        or np.any(rule.detJ == 0)
+        or not np.isfinite(signed_det).all()
+        or np.any(signed_det == 0)
+        or (coordinates.shape[1] == 3 and np.any(signed_det < 0))
         or (
-            coordinates.shape[1] == 3
-            and np.any(np.linalg.det(rule.jacobian_matrix) < 0)
+            coordinates.shape[1] == 2
+            and np.any((signed_det > 0).any(axis=1) & (signed_det < 0).any(axis=1))
         )
     ):
         raise ValueError("Invalid element Jacobian")

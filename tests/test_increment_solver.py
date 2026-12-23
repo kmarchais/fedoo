@@ -366,3 +366,196 @@ def test_invalid_kinematic_state_triggers_rollback_and_step_cut(stage):
     assert trial.rejections == 1
     assert trial.commits >= 2
     np.testing.assert_allclose(pb.get_dof_solution(), expected, atol=1e-12)
+
+
+def test_unbalanced_fp32_forces_and_bad_err0_are_rejected():
+    solution = solve(plate())
+
+    class HugeFP32(IncrementAssembly):
+        def solve_trial(self, pb, limit, tolerance):
+            return pb.t_fact * solution, 1
+
+        def internal_force(self):
+            # Norm overflows in FP32 (1e20**2 > 3.4e38) while staying finite in FP64.
+            return np.full(self.committed.shape, np.float32(1e20), dtype=np.float32)
+
+        def accept(self, pb):
+            pytest.fail("Severely unbalanced FP32 trial must not be accepted")
+
+    pb = plate()
+    solver = HugeFP32(pb)
+    pb.change_assembly(solver, update=False)
+    with pytest.raises(RuntimeError, match="not converged"):
+        solve(pb, solver)
+
+    for bad_err0 in (-1.0, 0.0, np.nan, np.inf):
+        bad_pb = plate()
+        bad_pb.set_nr_criterion("Force", err0=bad_err0)
+        with pytest.raises(ValueError, match="err0"):
+            bad_pb.check_increment_solver()
+
+
+def test_displacement_check_rejects_swapped_variables_and_mismatched_elm_type():
+    from fedoo.core.increment import UnsupportedModelError, check_displacement_problem
+
+    # Swapped variable registration: DispY gets rank 0 instead of DispX.
+    space = fd.ModelingSpace("2Dplane")
+    space.new_variable("DispY")
+    space.new_variable("DispX")
+    mesh = fd.mesh.rectangle_mesh(3, 3, elm_type="tri3")
+    mat = fd.constitutivelaw.ElasticIsotrop(210000.0, 0.3)
+    assembly = fd.Assembly.create(
+        fd.weakform.StressEquilibrium(mat, space=space), mesh, n_elm_gp=1
+    )
+    pb = fd.problem.NonLinear(assembly)
+    pb.set_nr_criterion("Force")
+    with pytest.raises(UnsupportedModelError, match="standard DOF order"):
+        check_displacement_problem(pb)
+
+    # Mismatched element interpolation on a valid space.
+    pb_ok = plate()
+    pb_ok.assembly.elm_type = "tri6"
+    with pytest.raises(UnsupportedModelError, match="element interpolation"):
+        check_displacement_problem(pb_ok)
+
+
+def test_commit_failure_restores_fields_without_materializing_lazy_loaders():
+    reference = plate()
+    solution = solve(reference)
+    force = reference.get_ext_forces().copy()
+    loaded = []
+
+    class FailOnSecondAccept(IncrementAssembly):
+        def __init__(self, pb):
+            super().__init__(pb)
+            self.calls = 0
+
+        def solve_trial(self, pb, limit, tolerance):
+            self.force = pb.t_fact * force
+            return pb.t_fact * solution, 1
+
+        def internal_force(self):
+            return self.force
+
+        def accept(self, pb):
+            self.calls += 1
+            if self.calls == 2:
+                return "not-a-mapping"
+            factor = pb.t_fact
+
+            def load():
+                loaded.append(factor)
+                return np.array([factor])
+
+            return {"History": FieldLoader(load)}
+
+    pb = plate()
+    source = pb.assembly
+    solver = FailOnSecondAccept(pb)
+    pb.change_assembly(solver, update=False)
+    with pytest.raises(TypeError, match="mapping"):
+        solve(pb, solver)
+    assert not loaded
+    assert pb.time == 0.5
+    np.testing.assert_allclose(pb.get_dof_solution(), 0.5 * solution)
+    np.testing.assert_allclose(pb.get_ext_forces(), 0.5 * force)
+    np.testing.assert_array_equal(source.sv["History"], [0.5])
+    assert loaded == [0.5]
+    assert source.sv["History"] is source.sv["History"]
+    assert loaded == [0.5]
+    np.testing.assert_array_equal(source.sv_start["History"], [0.5])
+
+
+def test_check_simcoon_material_enforces_integration_options():
+    from fedoo.core.increment import UnsupportedModelError, check_simcoon_material
+
+    props = np.array([210000.0, 0.3, 0.0, 250.0, 1000.0, 1.0])
+    good = fd.constitutivelaw.Simcoon("EPICP", props, tangent_mode=2)
+    assert check_simcoon_material(good) is good
+
+    cp = fd.constitutivelaw.Simcoon(
+        "EPICP", props, tangent_mode=2, integrator="closest_point"
+    )
+    with pytest.raises(UnsupportedModelError, match="integrator"):
+        check_simcoon_material(cp)
+
+    min_ncp = fd.constitutivelaw.Simcoon("EPICP", props, tangent_mode=2, ncp="min")
+    with pytest.raises(UnsupportedModelError, match="complementarity"):
+        check_simcoon_material(min_ncp)
+
+    custom = fd.constitutivelaw.Simcoon(
+        "EPICP", props, tangent_mode=2, umat=lambda *a, **kw: None
+    )
+    with pytest.raises(UnsupportedModelError, match="Custom UMAT"):
+        check_simcoon_material(custom)
+
+
+def test_named_resident_solver_reuses_across_stages_and_blocks_broken_fallback(
+    monkeypatch,
+):
+    reference = plate()
+    solution = solve(reference)
+    force = reference.get_ext_forces().copy()
+    created = []
+
+    class StageAssembly(IncrementAssembly):
+        def solve_trial(self, pb, limit, tolerance):
+            _, _, predictor = displacement_data(pb)
+            pull = pb.mesh.node_sets["right"][0]
+            scale = predictor[pull] / solution[pull]
+            self.force = scale * force
+            return scale * solution, 1
+
+        def internal_force(self):
+            return self.force
+
+        def accept(self, pb):
+            return {}
+
+    def factory(problem, *, fallback="raise"):
+        if fallback == "cpu" and problem._initialized:
+            return None
+        solver = StageAssembly(problem)
+        problem.change_assembly(solver, update=False)
+        created.append(solver)
+        return solver
+
+    monkeypatch.setattr("fedoo.problem.non_linear._load_solver", lambda *_: factory)
+
+    pb = plate()
+    right = pb.mesh.node_sets["right"]
+    pb.bc.remove(list(pb.bc.list_all())[-1])
+    stage1 = pb.bc.add("Dirichlet", right, "DispX", 0.5e-2)
+    pb.set_nr_criterion("Force")
+    pb.nlsolve(
+        t0=0.0, dt=0.5, tmax=0.5, update_dt=False, print_info=0, increment_solver="demo"
+    )
+    np.testing.assert_allclose(pb.get_dof_solution(), 0.5 * solution, atol=1e-12)
+
+    pb.bc.remove(stage1)
+    stage2 = pb.bc.add("Dirichlet", right, "DispX", 1e-2)
+    pb.nlsolve(
+        t0=0.5, dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver="demo"
+    )
+    assert len(created) == 1
+    np.testing.assert_allclose(pb.get_dof_solution(), solution, atol=1e-12)
+
+    # A fallback returning None while IncrementAssembly is still installed fails loudly.
+    with pytest.raises(RuntimeError, match="IncrementAssembly"):
+        pb.nlsolve(
+            t0=1.0,
+            dt=0.5,
+            tmax=1.5,
+            update_dt=False,
+            print_info=0,
+            increment_solver="demo",
+            increment_solver_options={"fallback": "cpu"},
+        )
+
+    pb.reset()
+    pb.bc.remove(stage2)
+    pb.bc.add("Dirichlet", right, "DispX", 0.5e-2)
+    pb.nlsolve(
+        t0=0.0, dt=0.5, tmax=0.5, update_dt=False, print_info=0, increment_solver="demo"
+    )
+    assert len(created) == 2

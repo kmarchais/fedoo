@@ -1,7 +1,7 @@
 """Adapt external displacement solvers to Fedoo's checked static increments."""
 
 from collections import UserDict
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 import numpy as np
@@ -28,7 +28,7 @@ class _Fields(UserDict):
         return value
 
     def copy(self):
-        return type(self)(dict(self))
+        return type(self)(self.data.copy())
 
 
 class UnsupportedModelError(ValueError):
@@ -92,6 +92,38 @@ def require_quadrature(assembly, count=None):
         )
 
 
+def check_simcoon_material(
+    law,
+    *,
+    allowed_integrators=(None, "default", "cutting_plane"),
+    allowed_ncp=("fischer_burmeister",),
+    allowed_tangent_modes=(2, "auto"),
+    allow_custom_umat=False,
+):
+    """Validate Simcoon integration options before substituting a device kernel."""
+    from fedoo.constitutivelaw.simcoon_umat import Simcoon
+
+    if not isinstance(law, Simcoon):
+        raise UnsupportedModelError("Requires a Simcoon constitutive law")
+    if not allow_custom_umat and not law.uses_standard_umat:
+        raise UnsupportedModelError(
+            f"Custom UMAT evaluator for {law.umat_name!r} cannot be replaced silently"
+        )
+    if law.integrator not in allowed_integrators:
+        raise UnsupportedModelError(
+            f"Unsupported Simcoon integrator {law.integrator!r} for {law.umat_name!r}"
+        )
+    if law.ncp not in allowed_ncp:
+        raise UnsupportedModelError(
+            f"Unsupported Simcoon complementarity method {law.ncp!r} for {law.umat_name!r}"
+        )
+    if law.tangent_mode not in allowed_tangent_modes:
+        raise UnsupportedModelError(
+            f"Unsupported Simcoon tangent_mode {law.tangent_mode!r} for {law.umat_name!r}"
+        )
+    return law
+
+
 def force_reference(problem):
     """Follow the current force reference, including resets between load cases."""
 
@@ -123,6 +155,18 @@ def check_displacement_problem(problem):
     if problem.n_dof != assembly.space.ndim * assembly.mesh.n_nodes or has_mpc(problem):
         raise UnsupportedModelError(
             "Requires displacement DOFs without multipoint constraints"
+        )
+    expected = ("DispX", "DispY", "DispZ")[: assembly.space.ndim]
+    if tuple(assembly.space.list_variables()) != expected or any(
+        assembly.space.variable_rank(name) != index
+        for index, name in enumerate(expected)
+    ):
+        raise UnsupportedModelError(
+            f"Requires displacement variables {expected} in standard DOF order"
+        )
+    if getattr(assembly, "elm_type", assembly.mesh.elm_type) != assembly.mesh.elm_type:
+        raise UnsupportedModelError(
+            "Requires assembly element interpolation to match the mesh element type"
         )
 
 
@@ -201,26 +245,39 @@ class IncrementAssembly(AssemblyBase):
     def update(self, pb, compute="all"):
         if not self.pending or compute != "vector":
             raise RuntimeError("The external solver supports vector updates only")
-        forces = np.asarray(self.internal_force())
-        if (
-            forces.shape != self.committed.shape
-            or forces.dtype.kind not in "fi"
-            or not np.isfinite(forces).all()
-        ):
+        raw = np.asarray(self.internal_force())
+        if raw.shape != self.committed.shape or raw.dtype.kind not in "fi":
+            raise ValueError("Invalid trial internal forces")
+        forces = np.asarray(raw, dtype=np.float64)
+        if not np.isfinite(forces).all():
             raise ValueError("Invalid trial internal forces")
         self.global_vector = -forces
 
     def accept(self, pb):
-        """Commit the provider's trial and return its output fields."""
+        """Commit the provider's trial and return its output fields.
+
+        Prepare the returned mapping before irreversibly promoting device state
+        so that commit() can restore host field mappings if publication fails.
+        """
         raise NotImplementedError
 
     def commit(self, pb):
         forces = self.global_vector
         if not self.pending or forces is None or forces is self.committed:
             raise RuntimeError("No checked trial to commit")
-        fields = self.accept(pb)
-        self.source.sv.update(fields)
-        self.source.sv_start.update(fields)
+        sv_backup = self.source.sv.copy()
+        sv_start_backup = self.source.sv_start.copy()
+        try:
+            fields = self.accept(pb)
+            if not isinstance(fields, Mapping):
+                raise TypeError("accept() must return a mapping of committed fields")
+            materialized = dict(fields)
+            self.source.sv.update(materialized)
+            self.source.sv_start.update(materialized)
+        except Exception:
+            self.source.sv = sv_backup
+            self.source.sv_start = sv_start_backup
+            raise
         self.committed = forces
         self.pending = False
 

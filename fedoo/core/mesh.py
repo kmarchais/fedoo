@@ -726,9 +726,22 @@ class Mesh(MeshBase):
         The total number and the id of nodes are modified
         """
         n_nodes = self.n_nodes
-        nds_del = node_couples[:, 1]  # list des noeuds a supprimer
-        nds_kept = node_couples[:, 0]
-        assert len(np.unique(nds_del)) == len(nds_del), "Duplicate merge source"
+        couples = np.asarray(node_couples)
+        if couples.ndim != 2 or couples.shape[1] != 2 or couples.dtype.kind not in "iu":
+            raise ValueError("node_couples must be an (N, 2) integer array")
+        if len(couples) == 0:
+            return
+        nds_del = couples[:, 1]  # list des noeuds a supprimer
+        nds_kept = couples[:, 0]
+        if (
+            np.any(nds_kept < 0)
+            or np.any(nds_kept >= n_nodes)
+            or np.any(nds_del < 0)
+            or np.any(nds_del >= n_nodes)
+        ):
+            raise ValueError("Merge node indices out of range")
+        if len(np.unique(nds_del)) != len(nds_del):
+            raise ValueError("Duplicate merge source")
         keep = np.ones(n_nodes, dtype=bool)
         keep[nds_del] = False
         new_num = np.cumsum(keep, dtype=int) - 1
