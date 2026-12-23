@@ -205,11 +205,20 @@ class IncrementAssembly(AssemblyBase):
 
     def __init__(self, problem):
         self.problem = problem
-        self.source = problem.assembly
+        self.source = (
+            problem.assembly.source
+            if isinstance(problem.assembly, IncrementAssembly)
+            else problem.assembly
+        )
         super().__init__(space=self.source.space)
         self.mesh = self.source.mesh
         self.committed = self.global_vector = np.zeros(problem.n_dof)
         self.pending = False
+        self._model_fingerprint = (
+            problem._model_fingerprint(self.source)
+            if hasattr(problem, "_model_fingerprint")
+            else None
+        )
 
     def __getattr__(self, name):
         return getattr(self.source, name)

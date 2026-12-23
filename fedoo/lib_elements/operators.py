@@ -54,31 +54,33 @@ def element_operators(elm_type, nodes, elements, n_elm_gp=None):
         grad[1] = x[2] - x[1], x[0] - x[2], x[1] - x[0]
         grad /= det
         return grad.transpose(2, 0, 1)[None], (np.abs(det) * 0.5)[None]
+    elem_coords = coordinates[cells]
     try:
-        rule.compute_jacobian_with_inverse(coordinates[cells])
+        rule.compute_jacobian_with_inverse(elem_coords)
     except np.linalg.LinAlgError as error:
         raise ValueError("Singular element Jacobian") from error
     signed_det = np.linalg.det(rule.jacobian_matrix)
-    if coordinates.shape[1] == 2 and cells.shape[1] == 4:
-        p0, p1, p2, p3 = coordinates[cells].transpose(1, 0, 2)
-        e01, e03 = p1 - p0, p3 - p0
-        e12, e32 = p2 - p1, p2 - p3
-        corners = 0.25 * np.column_stack(
-            (
-                e01[:, 0] * e03[:, 1] - e01[:, 1] * e03[:, 0],
-                e01[:, 0] * e12[:, 1] - e01[:, 1] * e12[:, 0],
-                e32[:, 0] * e12[:, 1] - e32[:, 1] * e12[:, 0],
-                e32[:, 0] * e03[:, 1] - e32[:, 1] * e03[:, 0],
-            )
+    xi_nd = getattr(rule, "xi_nd", None)
+    if xi_nd is not None:
+        geom_cls = next(
+            cls
+            for cls in type(rule).__mro__
+            if not getattr(cls, "use_center_jacobian", False)
         )
-        signed_det = np.concatenate((signed_det, corners), axis=1)
+        dn_nodes = np.asarray(
+            geom_cls.shape_function_derivative(rule, np.asarray(xi_nd, dtype=float)),
+            dtype=float,
+        )
+        if dn_nodes.shape == (len(xi_nd), coordinates.shape[1], cells.shape[1]):
+            node_det = np.linalg.det(dn_nodes @ elem_coords[:, None])
+            signed_det = np.concatenate((signed_det, node_det), axis=1)
     if (
         not np.isfinite(rule.detJ).all()
         or not np.isfinite(signed_det).all()
         or np.any(signed_det == 0)
         or (coordinates.shape[1] == 3 and np.any(signed_det < 0))
         or (
-            coordinates.shape[1] == 2
+            coordinates.shape[1] < 3
             and np.any((signed_det > 0).any(axis=1) & (signed_det < 0).any(axis=1))
         )
     ):

@@ -878,3 +878,175 @@ def test_cached_named_solver_detects_material_mutation_host_advance_and_option_m
         increment_solver_options=opts,
     )
     assert seen_opts == ["fp32", "fp64", "fp64"]
+
+
+def test_resident_pre_first_solve_callback_reattach_wrapper_and_elastoplasticity():
+    import functools
+
+    ref = plate()
+    solution = solve(ref)
+    force = ref.get_ext_forces().copy()
+
+    class FixedResident(IncrementAssembly):
+        def __init__(self, pb):
+            super().__init__(pb)
+            self.commits = 0
+
+        def solve_trial(self, pb, limit, tolerance):
+            _, _, predictor = displacement_data(pb)
+            pull = pb.mesh.node_sets["right"][0]
+            scale = predictor[pull] / solution[pull]
+            self.force = scale * force
+            return scale * solution, 1
+
+        def internal_force(self):
+            return self.force
+
+        def accept(self, pb):
+            self.commits += 1
+            return {}
+
+    # 1) Mutating E after installation but BEFORE the first solve is rejected.
+    pb1 = plate()
+    res1 = FixedResident(pb1)
+    pb1.change_assembly(res1, update=False)
+    res1.source.weakform.constitutivelaw.E *= 2.0
+    with pytest.raises(RuntimeError, match="configuration changed"):
+        pb1.nlsolve(
+            dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res1
+        )
+    assert res1.commits == 0
+
+    # 2) Mutating E or mesh inside a callback during a stage is rejected before next trial.
+    pb2 = plate()
+    res2 = FixedResident(pb2)
+    pb2.change_assembly(res2, update=False)
+
+    def mutate_in_callback(pb):
+        if pb.time > 0.0:
+            res2.source.weakform.constitutivelaw.E *= 2.0
+
+    with pytest.raises(RuntimeError, match="configuration changed"):
+        pb2.nlsolve(
+            dt=0.5,
+            tmax=1.0,
+            update_dt=False,
+            print_info=0,
+            callback=mutate_in_callback,
+            exec_callback_at_each_iter=True,
+            increment_solver=res2,
+        )
+    assert res2.commits == 1
+
+    # 3) Detaching, mutating, and reattaching an old IncrementAssembly is rejected.
+    pb3 = plate()
+    orig3 = pb3.assembly
+    res3 = FixedResident(pb3)
+    pb3.change_assembly(res3, update=False)
+    pb3.change_assembly(orig3, update=False)
+    orig3.weakform.constitutivelaw.E *= 2.0
+    pb3.change_assembly(res3, update=False)
+    with pytest.raises(RuntimeError, match="configuration changed"):
+        pb3.nlsolve(
+            dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res3
+        )
+
+    # 4) Wrapping an active IncrementAssembly (e.g. functools.partial) still
+    # enforces commit() and rollback() on the resident assembly independently.
+    class RejectOnceResident(FixedResident):
+        def __init__(self, pb):
+            super().__init__(pb)
+            self.rejected = False
+            self.rollbacks = 0
+
+        def solve_trial(self, pb, limit, tolerance):
+            if not self.rejected:
+                self.rejected = True
+                return None, limit
+            return super().solve_trial(pb, limit, tolerance)
+
+        def rollback(self, pb):
+            self.rollbacks += 1
+            super().rollback(pb)
+
+    pb4 = plate()
+    res4 = RejectOnceResident(pb4)
+    pb4.change_assembly(res4, update=False)
+    pb4.nlsolve(
+        dt=0.5,
+        tmax=1.0,
+        update_dt=True,
+        print_info=0,
+        increment_solver=functools.partial(res4),
+    )
+    assert res4.rollbacks == 1
+    assert res4.commits >= 2
+    assert not res4.pending
+    np.testing.assert_allclose(pb4.get_ext_forces(), force, atol=1e-12)
+
+    # 5) ElastoPlasticity hardening mutation is detected in the model fingerprint.
+    fd.ModelingSpace("2Dplane")
+    mesh_ep = fd.mesh.rectangle_mesh(3, 3, elm_type="tri3")
+    ep = fd.constitutivelaw.ElastoPlasticity(1e3, 0.3, 10.0)
+    ep.set_hardening_function("power", h=100.0, beta=1.0)
+    pb_ep = fd.problem.NonLinear(
+        fd.Assembly.create(fd.weakform.StressEquilibrium(ep), mesh_ep, n_elm_gp=1)
+    )
+    pb_ep.bc.add("Dirichlet", mesh_ep.node_sets["left"], "Disp", 0.0)
+    pb_ep.bc.add("Dirichlet", mesh_ep.node_sets["right"], "DispX", 1e-2)
+    pb_ep.set_nr_criterion("Force")
+    res_ep = FixedResident(pb_ep)
+    pb_ep.change_assembly(res_ep, update=False)
+    fp_before = pb_ep._model_fingerprint()
+    ep.set_hardening_function("power", h=1000.0, beta=1.0)
+    assert pb_ep._model_fingerprint() != fp_before
+    with pytest.raises(RuntimeError, match="configuration changed"):
+        pb_ep.nlsolve(
+            dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res_ep
+        )
+
+
+def test_tiny_prescribed_displacement_cannot_be_bypassed_by_zeros():
+    fd.ModelingSpace("2Dplane")
+    mesh = fd.mesh.rectangle_mesh(3, 3, elm_type="tri3")
+    law = fd.constitutivelaw.ElasticIsotrop(1e3, 0.3)
+    pb_ref = fd.problem.NonLinear(
+        fd.Assembly.create(fd.weakform.StressEquilibrium(law), mesh, n_elm_gp=1)
+    )
+    pb_ref.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
+    pb_ref.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 1e-15)
+    pb_ref.set_solver("direct_scipy")
+    pb_ref.set_nr_criterion("Force")
+    exact = solve(pb_ref)
+
+    pb = fd.problem.NonLinear(
+        fd.Assembly.create(
+            fd.weakform.StressEquilibrium(fd.constitutivelaw.ElasticIsotrop(1e3, 0.3)),
+            mesh,
+            n_elm_gp=1,
+        )
+    )
+    pb.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
+    pb.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 1e-15)
+    pb.set_solver("direct_scipy")
+    pb.set_nr_criterion("Force")
+
+    # Zero displacement against prescribed 1e-15 must fail the constraint check.
+    with pytest.raises(ValueError, match="violates constraints"):
+        pb.nlsolve(
+            dt=1.0,
+            tmax=1.0,
+            update_dt=False,
+            print_info=0,
+            increment_solver=lambda p, m, t: (np.zeros(p.n_dof), 1),
+        )
+
+    # Exact tiny displacement passes both constraint and force checks.
+    pb.nlsolve(
+        dt=1.0,
+        tmax=1.0,
+        update_dt=False,
+        print_info=0,
+        increment_solver=lambda p, m, t: (exact, 1),
+    )
+    np.testing.assert_allclose(pb.get_dof_solution(), exact, rtol=1e-14, atol=0.0)

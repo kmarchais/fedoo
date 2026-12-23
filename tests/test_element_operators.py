@@ -64,6 +64,14 @@ def test_folded_quad_is_rejected_while_clockwise_quad_succeeds():
     np.testing.assert_allclose(grad[:, 0] @ cw, np.broadcast_to(np.eye(2), (4, 2, 2)))
 
 
+def test_folded_hex8_is_rejected():
+    folded = np.asarray(get_element("hex8")(8).xi_nd, dtype=float).copy()
+    folded[6] = [0.0, 0.0, 0.0]
+    for kind, count in (("hex8", 8), ("hex8", 1), ("hex8r", 1)):
+        with pytest.raises(ValueError, match="Jacobian"):
+            element_operators(kind, folded, [[0, 1, 2, 3, 4, 5, 6, 7]], count)
+
+
 @pytest.mark.parametrize("kind", ["tri3", "tri3r"])
 def test_constant_triangle_gradients_match_full_quadrature(kind):
     nodes = np.array([[0.3, -1.5], [2, 1], [1, 4], [3, 5]])

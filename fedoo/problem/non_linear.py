@@ -1,4 +1,5 @@
 from __future__ import annotations
+import functools
 import hashlib
 import numpy as np
 from fedoo.core.assembly import Assembly
@@ -62,30 +63,119 @@ def _freeze_option(value):
     return False, None
 
 
-def _snapshot_attr(value):
+_LAW_RUNTIME_ATTRS = frozenset(
+    {
+        "is_initialized",
+        "_current_stress",
+        "_current_plastic_strain",
+        "_current_plasticity",
+        "_current_tangent",
+        "_has_trial",
+        "_macro_start_snapshots",
+        "_strain_bc",
+        "_list_volume",
+        "_owner",
+        "_n_gp",
+        "_material_assembly",
+        "list_problem",
+        "list_mesh",
+        "list_assembly",
+    }
+)
+
+
+def _normalize_nlgeom(wf_nlgeom, pb_nlgeom):
+    value = pb_nlgeom if wf_nlgeom is None else wf_nlgeom
+    if isinstance(value, bool):
+        return "UL" if value else False
+    if isinstance(value, str):
+        upper = value.upper()
+        if upper in ("UL", "TL"):
+            return upper
+    return value
+
+
+def _snapshot_attr(value, _seen=None):
     """Return an equality-safe immutable summary of a model attribute."""
-    if value is None or isinstance(value, (bool, int, float, str, bytes, type)):
+    if value is None or isinstance(
+        value, (bool, int, float, complex, str, bytes, type)
+    ):
         return (type(value), value)
     if isinstance(value, np.generic):
         return (type(value), value.item())
     if isinstance(value, np.ndarray):
         if value.dtype.hasobject:
-            return (
-                np.ndarray,
-                value.shape,
-                str(value.dtype),
-                tuple(_snapshot_attr(item) for item in value.flat),
-            )
+            seen = set() if _seen is None else _seen
+            obj_id = id(value)
+            if obj_id in seen:
+                return ("cycle", obj_id)
+            seen.add(obj_id)
+            try:
+                return (
+                    np.ndarray,
+                    value.shape,
+                    str(value.dtype),
+                    tuple(_snapshot_attr(item, seen) for item in value.flat),
+                )
+            finally:
+                seen.remove(obj_id)
         buf = memoryview(np.ascontiguousarray(value).ravel()).cast("B")
         digest = hashlib.blake2b(buf, digest_size=16).digest()
         return (np.ndarray, value.shape, str(value.dtype), digest)
-    if isinstance(value, (tuple, list)):
-        return (type(value), tuple(_snapshot_attr(item) for item in value))
-    if isinstance(value, dict):
-        return (
-            dict,
-            frozenset((_snapshot_attr(k), _snapshot_attr(v)) for k, v in value.items()),
-        )
+    if isinstance(value, (tuple, list, dict, set, frozenset, functools.partial)):
+        seen = set() if _seen is None else _seen
+        obj_id = id(value)
+        if obj_id in seen:
+            return ("cycle", obj_id)
+        seen.add(obj_id)
+        try:
+            if isinstance(value, (tuple, list)):
+                return (
+                    type(value),
+                    tuple(_snapshot_attr(item, seen) for item in value),
+                )
+            if isinstance(value, dict):
+                return (
+                    dict,
+                    frozenset(
+                        (_snapshot_attr(k, seen), _snapshot_attr(v, seen))
+                        for k, v in value.items()
+                    ),
+                )
+            if isinstance(value, (set, frozenset)):
+                return (
+                    type(value),
+                    frozenset(_snapshot_attr(item, seen) for item in value),
+                )
+            return (
+                functools.partial,
+                _snapshot_attr(value.func, seen),
+                _snapshot_attr(value.args, seen),
+                _snapshot_attr(value.keywords, seen),
+            )
+        finally:
+            seen.remove(obj_id)
+    closure = getattr(value, "__closure__", None)
+    if closure is not None:
+        seen = set() if _seen is None else _seen
+        obj_id = id(value)
+        if obj_id in seen:
+            return ("cycle", obj_id)
+        seen.add(obj_id)
+        try:
+            cells = []
+            for cell in closure:
+                try:
+                    cells.append(_snapshot_attr(cell.cell_contents, seen))
+                except ValueError:
+                    cells.append(("empty_cell",))
+            return (type(value), obj_id, tuple(cells))
+        finally:
+            seen.remove(obj_id)
+    bound_self = getattr(value, "__self__", None)
+    bound_func = getattr(value, "__func__", None)
+    if bound_self is not None and bound_func is not None:
+        return (type(value), id(bound_self), id(bound_func))
     return (object, id(value))
 
 
@@ -1617,15 +1707,17 @@ class NonLinear(Problem):
             if not np.isfinite(value) or value <= 0:
                 raise ValueError("Force reference err0 must be finite and positive")
 
-    def _model_fingerprint(self):
+    def _model_fingerprint(self, source=None):
         """Snapshot the active assembly, weakform and material configuration."""
         from fedoo.core.increment import IncrementAssembly
 
-        source = (
-            self.__assembly.source
-            if isinstance(self.__assembly, IncrementAssembly)
-            else self.__assembly
-        )
+        if source is None:
+            source = (
+                self.__assembly.source
+                if isinstance(self.__assembly, IncrementAssembly)
+                else self.__assembly
+            )
+        pb_nlgeom = getattr(self, "nlgeom", None)
         leaves = (
             tuple(source.iter_leaf()) if hasattr(source, "iter_leaf") else (source,)
         )
@@ -1641,30 +1733,28 @@ class NonLinear(Problem):
             wf_snapshots = []
             for wf in wf_leaves:
                 law = getattr(wf, "constitutivelaw", None)
+                law_dict = getattr(law, "__dict__", None)
+                if law_dict is not None:
+                    law_state = frozenset(
+                        (key, _snapshot_attr(val))
+                        for key, val in law_dict.items()
+                        if key not in _LAW_RUNTIME_ATTRS
+                    )
+                else:
+                    law_state = None
                 wf_snapshots.append(
                     (
                         id(wf),
                         type(wf),
-                        _snapshot_attr(getattr(wf, "nlgeom", None)),
+                        _snapshot_attr(
+                            _normalize_nlgeom(getattr(wf, "nlgeom", None), pb_nlgeom)
+                        ),
                         _snapshot_attr(getattr(wf, "incompressibility", None)),
                         _snapshot_attr(getattr(wf, "corate", None)),
+                        _snapshot_attr(getattr(wf, "convert_tangent", None)),
                         id(law),
                         type(law),
-                        _snapshot_attr(getattr(law, "umat", None)),
-                        _snapshot_attr(getattr(law, "umat_name", None)),
-                        _snapshot_attr(getattr(law, "integrator", None)),
-                        _snapshot_attr(getattr(law, "ncp", None)),
-                        _snapshot_attr(getattr(law, "tangent_mode", None)),
-                        _snapshot_attr(getattr(law, "is_isotropic", None)),
-                        _snapshot_attr(getattr(law, "local_frame", None)),
-                        _snapshot_attr(getattr(law, "n_statev", None)),
-                        _snapshot_attr(getattr(law, "use_elastic_lt", None)),
-                        _snapshot_attr(getattr(law, "E", None)),
-                        _snapshot_attr(getattr(law, "nu", None)),
-                        _snapshot_attr(getattr(law, "young_modulus", None)),
-                        _snapshot_attr(getattr(law, "poisson_ratio", None)),
-                        _snapshot_attr(getattr(law, "yield_stress", None)),
-                        _snapshot_attr(getattr(law, "props", None)),
+                        law_state,
                     )
                 )
             leaf_snapshots.append(
@@ -1684,16 +1774,35 @@ class NonLinear(Problem):
         return (
             id(source),
             tuple(leaf_snapshots),
-            _snapshot_attr(getattr(self, "nlgeom", None)),
+            _snapshot_attr(_normalize_nlgeom(pb_nlgeom, pb_nlgeom)),
             _snapshot_attr(self.nr_parameters["criterion"]),
             _snapshot_attr(self.nr_parameters["norm_type"]),
         )
+
+    def _check_resident_fingerprint(self, fingerprint=None):
+        """Reject model or material changes behind an active IncrementAssembly."""
+        from fedoo.core.increment import IncrementAssembly
+
+        if not isinstance(self.__assembly, IncrementAssembly):
+            return
+        expected = getattr(self.__assembly, "_model_fingerprint", None)
+        if expected is None:
+            expected = self._active_increment_fingerprint
+        if expected is None:
+            return
+        current = self._model_fingerprint() if fingerprint is None else fingerprint
+        if expected != current:
+            raise RuntimeError(
+                "Model or material configuration changed while an external "
+                "IncrementAssembly is active; reset the problem first"
+            )
 
     def _external_increment(self, solver, max_subiter, tol_nr):
         """Check a trial against the full constraint map and Fedoo's residual."""
         self.check_increment_solver()
         self._alpha = 1
         self.apply_boundary_conditions(self.t_fact, self.t_fact_old)
+        self._check_resident_fingerprint()
         try:
             total, count = solver(self, max_subiter, tol_nr)
         except InvalidKinematicStateError:
@@ -1713,15 +1822,30 @@ class NonLinear(Problem):
             or not np.isfinite(total).all()
         ):
             raise ValueError("Invalid external displacement")
-        self._dU = total.astype(float, copy=False) - self._U
+        total_f = total.astype(float, copy=False)
+        u_prev = (
+            np.full(self.n_dof, float(self._U))
+            if np.isscalar(self._U)
+            else np.asarray(self._U, dtype=float)
+        )
+        self._dU = total_f - u_prev
         if self._MFext is None:
             # On free DOFs the Dirichlet projection is the identity.
-            actual = self._dU[self._dof_slave]
-            projected = self._Xbc[self._dof_slave]
+            slave = self._dof_slave
+            actual = self._dU[slave]
+            projected = self._Xbc[slave]
+            scale = np.maximum.reduce(
+                (np.abs(u_prev[slave]), np.abs(total_f[slave]), np.abs(projected))
+            )
         else:
             actual = self._dU
-            projected = self._MatCB @ actual[self._dof_free] + self._Xbc
-        if not np.allclose(actual, projected, rtol=1e-12, atol=1e-14):
+            free_actual = actual[self._dof_free]
+            projected = self._MatCB @ free_actual + self._Xbc
+            row_scale = abs(self._MatCB) @ np.abs(free_actual) + np.abs(self._Xbc)
+            scale = np.maximum.reduce(
+                (np.abs(u_prev), np.abs(total_f), np.abs(projected), row_scale)
+            )
+        if not np.all(np.abs(actual - projected) <= 1e-12 * scale):
             raise ValueError("External displacement violates constraints")
         try:
             self.update("vector")
@@ -1911,15 +2035,7 @@ class NonLinear(Problem):
 
         active_resident = isinstance(self.__assembly, IncrementAssembly)
         fingerprint = self._model_fingerprint()
-        if (
-            active_resident
-            and self._active_increment_fingerprint is not None
-            and self._active_increment_fingerprint != fingerprint
-        ):
-            raise RuntimeError(
-                "Model or material configuration changed while an external "
-                "IncrementAssembly is active; reset the problem first"
-            )
+        self._check_resident_fingerprint(fingerprint)
 
         pending_cache = None
         clear_cache = False
@@ -1961,25 +2077,25 @@ class NonLinear(Problem):
                 "increment_solver_options requires a named increment_solver"
             )
         else:
-            if increment_solver is None and active_resident:
-                raise RuntimeError(
-                    "Cannot run host iterations while an external IncrementAssembly "
-                    "is active; pass the active increment_solver or reset the problem first"
-                )
-            if (
-                active_resident
-                and self._active_increment_fingerprint is not None
-                and increment_solver is self.__assembly
-            ):
-                validate_reuse = getattr(increment_solver, "validate_reuse", None)
-                if validate_reuse is not None:
-                    validate_reuse(self)
+            if active_resident:
+                if increment_solver is None:
+                    raise RuntimeError(
+                        "Cannot run host iterations while an external IncrementAssembly "
+                        "is active; pass the active increment_solver or reset the problem first"
+                    )
+                if self._active_increment_fingerprint is not None:
+                    validate_reuse = getattr(self.__assembly, "validate_reuse", None)
+                    if validate_reuse is not None:
+                        validate_reuse(self)
             if (
                 self._named_increment_solver is not None
                 and increment_solver is not self._named_increment_solver[3]
             ):
                 clear_cache = True
 
+        resident = (
+            self.__assembly if isinstance(self.__assembly, IncrementAssembly) else None
+        )
         commit = rollback = None
         if increment_solver is not None:
             self.check_increment_solver()
@@ -2068,16 +2184,24 @@ class NonLinear(Problem):
                 if convergence and max_increment:
                     increment_ratio, limited = self._increment_ratio(max_increment)
                 accepted = convergence and increment_ratio <= 1
-                if accepted and commit is not None:
-                    commit(self)
+                if accepted:
+                    if commit is not None:
+                        commit(self)
+                    if resident is not None and resident.pending:
+                        resident.commit(self)
             except Exception:
                 if increment_solver is not None:
                     self.to_start()
                     if rollback is not None:
                         rollback(self)
+                    if resident is not None and rollback != resident.rollback:
+                        resident.rollback(self)
                 raise
-            if not accepted and rollback is not None:
-                rollback(self)
+            if not accepted:
+                if rollback is not None:
+                    rollback(self)
+                if resident is not None and rollback != resident.rollback:
+                    resident.rollback(self)
 
             if convergence and max_increment:
                 if increment_ratio > 1:
