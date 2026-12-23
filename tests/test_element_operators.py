@@ -146,7 +146,8 @@ def test_unsupported_element_families_are_rejected_with_value_error():
 
 
 def test_coplanar_tet_extreme_thin_triangle_and_quad4r_default_quadrature():
-    # Exactly coplanar integer tet4/tet4r whose det J rounds to +1e-16 must be rejected.
+    # Exactly coplanar integer tet4/tet4r whose det J rounds to +1e-16 must be rejected,
+    # including when a vertex or the full cell is rescaled to 2**-600.
     coplanar = np.array(
         [
             [-1.0, -1.0, 2.0],
@@ -155,9 +156,20 @@ def test_coplanar_tet_extreme_thin_triangle_and_quad4r_default_quadrature():
             [-2.0, 0.0, -3.0],
         ]
     )
-    for kind in ("tet4", "tet4r"):
-        with pytest.raises(ValueError, match="Jacobian"):
-            element_operators(kind, coplanar, [[0, 1, 2, 3]])
+    coplanar_node4 = coplanar.copy()
+    coplanar_node4[3] *= 2.0**-600
+    coplanar_origin = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [-1.0, -1.0, 2.0],
+            [-3.0, -1.0, -1.0],
+            np.array([-2.0, 0.0, -3.0]) * (2.0**-600),
+        ]
+    )
+    for bad_tet in (coplanar, coplanar_node4, coplanar_origin, coplanar * (2.0**-600)):
+        for kind in ("tet4", "tet4r"):
+            with pytest.raises(ValueError, match="Jacobian"):
+                element_operators(kind, bad_tet, [[0, 1, 2, 3]])
 
     # Subnormal-width triangle whose gradients overflow to inf must be rejected.
     thin_tri = np.array([[0.0, 0.0], [1e-310, 0.0], [0.0, 1.0]])
@@ -165,13 +177,53 @@ def test_coplanar_tet_extreme_thin_triangle_and_quad4r_default_quadrature():
         with pytest.raises(ValueError, match="Jacobian"):
             element_operators(kind, thin_tri, [[0, 1, 2]], count)
 
-    # All 16 verified classes work with default quadrature (including quad4r).
+    # All 16 verified classes work with default quadrature (including quad4r via
+    # element_list, require_quadrature, and Assembly.create).
+    from fedoo.core.increment import UnsupportedModelError, require_quadrature
+    from fedoo.lib_elements.element_list import get_default_n_gp
+
+    assert get_default_n_gp("quad4r") == 1
     d, w = reference_rule("quad4r")
     assert d.shape == (1, 2, 4) and w.shape == (1,)
     qnodes = np.asarray(get_element("quad4r")(1).xi_nd, dtype=float)
     grad, weights = element_operators("quad4r", qnodes, [[0, 1, 2, 3]])
     assert grad.shape == (1, 1, 2, 4)
     np.testing.assert_allclose(weights, [[4.0]], atol=1e-14)
+    fd.ModelingSpace("2Dplane")
+    mesh_q4r = fd.Mesh(qnodes, np.array([[0, 1, 2, 3]]), "quad4r")
+    asm_q4r = fd.Assembly.create(
+        fd.weakform.StressEquilibrium(fd.constitutivelaw.ElasticIsotrop(1e3, 0.3)),
+        mesh_q4r,
+    )
+    assert asm_q4r.n_elm_gp == 1
+    require_quadrature(asm_q4r, 1)
+    with pytest.raises(UnsupportedModelError):
+        require_quadrature(asm_q4r, 4)
+
+
+@pytest.mark.parametrize(
+    ("kind", "n_gp", "expected_measure"),
+    [
+        ("tri3", 4, 0.5),
+        ("tri6", 4, 0.5),
+        ("tet4", 5, 1.0 / 6.0),
+        ("tet10", 5, 1.0 / 6.0),
+    ],
+)
+def test_signed_simplex_quadrature_rules_reproduce_affine_gradients(
+    kind, n_gp, expected_measure
+):
+    rule = get_element(kind)(n_gp)
+    nodes = np.asarray(rule.xi_nd, dtype=float)
+    dim = nodes.shape[1]
+    cells = [list(range(len(nodes)))]
+    grad, weights = element_operators(kind, nodes, cells, n_gp)
+    assert grad.shape == (n_gp, 1, dim, len(nodes))
+    assert np.any(weights < 0.0)
+    np.testing.assert_allclose(weights.sum(), expected_measure, atol=1e-14)
+    np.testing.assert_allclose(
+        grad[:, 0] @ nodes, np.broadcast_to(np.eye(dim), (n_gp, dim, dim)), atol=1e-14
+    )
 
 
 @pytest.mark.parametrize("kind", ["tri3", "tri3r"])

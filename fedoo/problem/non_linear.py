@@ -1,6 +1,7 @@
 from __future__ import annotations
 import functools
 import hashlib
+import sys
 import types
 import numpy as np
 from fedoo.core.assembly import Assembly
@@ -96,17 +97,43 @@ def _normalize_nlgeom(wf_nlgeom, pb_nlgeom):
     return value
 
 
-def _code_global_names(code):
-    names = set(code.co_names)
-    for const in code.co_consts:
-        if isinstance(const, types.CodeType):
-            names.update(_code_global_names(const))
-    return names
+class _OpaqueValue:
+    """Marker for unverified callables or opaque dependencies.
+
+    Each instance is distinct so fingerprints containing one never match
+    across stages or resident solver invocations.
+    """
+
+
+def _has_opaque(value):
+    if isinstance(value, _OpaqueValue):
+        return True
+    if isinstance(value, (tuple, frozenset)):
+        return any(_has_opaque(item) for item in value)
+    return False
+
+
+_POWER_HARDENING_CODES = None
+
+
+def _is_builtin_power_hardening(func):
+    global _POWER_HARDENING_CODES
+    if not isinstance(func, types.FunctionType):
+        return False
+    if _POWER_HARDENING_CODES is None:
+        from fedoo.constitutivelaw.elasto_plasticity import ElastoPlasticity
+
+        _POWER_HARDENING_CODES = frozenset(
+            const
+            for const in ElastoPlasticity.set_hardening_function.__code__.co_consts
+            if isinstance(const, types.CodeType)
+        )
+    return func.__code__ in _POWER_HARDENING_CODES
 
 
 def _snapshot_object_state(obj, seen, depth):
     if depth > 6 or isinstance(obj, (type, types.ModuleType)):
-        return (object, id(obj))
+        return _OpaqueValue()
     from fedoo.core.base import AssemblyBase, ConstitutiveLaw
     from fedoo.core.mesh import Mesh
     from fedoo.core.modelingspace import ModelingSpace
@@ -119,6 +146,13 @@ def _snapshot_object_state(obj, seen, depth):
         return ("cycle", obj_id)
     seen.add(obj_id)
     try:
+        fp_hook = getattr(obj, "configuration_fingerprint", None)
+        if callable(fp_hook):
+            return (
+                type(obj),
+                "__configuration_fingerprint__",
+                _snapshot_attr(fp_hook(), seen, depth + 1),
+            )
         skip = _LAW_RUNTIME_ATTRS if isinstance(obj, ConstitutiveLaw) else ()
         items = []
         obj_dict = getattr(obj, "__dict__", None)
@@ -127,7 +161,11 @@ def _snapshot_object_state(obj, seen, depth):
                 if key not in skip:
                     items.append((key, _snapshot_attr(val, seen, depth + 1)))
         slot_names = set()
+        class_items = []
+        seen_class_attrs = set()
         for cls in type(obj).__mro__:
+            if cls is object or cls is ConstitutiveLaw:
+                continue
             slots = getattr(cls, "__slots__", ())
             if isinstance(slots, str):
                 slots = (slots,)
@@ -142,27 +180,45 @@ def _snapshot_object_state(obj, seen, depth):
                 )
                 if attr not in skip:
                     slot_names.add(attr)
+            for key, val in cls.__dict__.items():
+                if (
+                    key in seen_class_attrs
+                    or key in skip
+                    or key.startswith("__")
+                    or callable(val)
+                    or hasattr(val, "__get__")
+                ):
+                    continue
+                seen_class_attrs.add(key)
+                class_items.append((key, _snapshot_attr(val, seen, depth + 1)))
         for slot in slot_names:
             try:
                 val = getattr(obj, slot)
             except AttributeError:
                 continue
             items.append((slot, _snapshot_attr(val, seen, depth + 1)))
-        if not items and obj_dict is None and not slot_names:
-            return (object, obj_id)
-        return (type(obj), obj_id, frozenset(items))
+        if obj_dict is None and not slot_names:
+            return _OpaqueValue()
+        return (
+            type(obj),
+            obj_id,
+            frozenset(items),
+            frozenset(class_items),
+        )
     finally:
         seen.remove(obj_id)
 
 
 def _snapshot_attr(value, _seen=None, _depth=0):
     """Return an equality-safe immutable summary of a model attribute."""
-    if value is None or isinstance(
-        value, (bool, int, float, complex, str, bytes, type)
-    ):
+    if _depth > 6:
+        return _OpaqueValue()
+    if value is None or isinstance(value, (bool, int, float, complex, str, bytes)):
         return (type(value), value)
-    if isinstance(value, types.ModuleType):
-        return (types.ModuleType, id(value))
+    if isinstance(value, (slice, range)):
+        return (type(value), value.start, value.stop, value.step)
+    if isinstance(value, (type, types.ModuleType)):
+        return _OpaqueValue()
     if isinstance(value, np.void):
         seen = set() if _seen is None else _seen
         if value.dtype.names:
@@ -201,7 +257,7 @@ def _snapshot_attr(value, _seen=None, _depth=0):
         buf = memoryview(np.ascontiguousarray(value).ravel()).cast("B")
         digest = hashlib.blake2b(buf, digest_size=16).digest()
         return (np.ndarray, value.shape, str(value.dtype), digest)
-    if isinstance(value, (tuple, list, dict, set, frozenset, functools.partial)):
+    if isinstance(value, (tuple, list, dict, set, frozenset)):
         seen = set() if _seen is None else _seen
         obj_id = id(value)
         if obj_id in seen:
@@ -224,84 +280,70 @@ def _snapshot_attr(value, _seen=None, _depth=0):
                         for k, v in value.items()
                     ),
                 )
-            if isinstance(value, (set, frozenset)):
-                return (
-                    type(value),
-                    frozenset(_snapshot_attr(item, seen, _depth + 1) for item in value),
-                )
             return (
-                functools.partial,
-                _snapshot_attr(value.func, seen, _depth + 1),
-                _snapshot_attr(value.args, seen, _depth + 1),
-                _snapshot_attr(value.keywords, seen, _depth + 1),
+                type(value),
+                frozenset(_snapshot_attr(item, seen, _depth + 1) for item in value),
             )
-        finally:
-            seen.remove(obj_id)
-    bound_self = getattr(value, "__self__", None)
-    bound_func = getattr(value, "__func__", None)
-    if bound_self is not None and bound_func is not None:
-        seen = set() if _seen is None else _seen
-        return (
-            type(value),
-            id(bound_self),
-            _snapshot_object_state(bound_self, seen, _depth + 1),
-            _snapshot_attr(bound_func, seen, _depth + 1),
-        )
-    if isinstance(value, types.FunctionType):
-        seen = set() if _seen is None else _seen
-        obj_id = id(value)
-        if obj_id in seen:
-            return ("cycle", obj_id)
-        seen.add(obj_id)
-        try:
-            cells = None
-            if value.__closure__ is not None:
-                cell_items = []
-                for cell in value.__closure__:
-                    try:
-                        cell_items.append(
-                            _snapshot_attr(cell.cell_contents, seen, _depth + 1)
-                        )
-                    except ValueError:
-                        cell_items.append(("empty_cell",))
-                cells = tuple(cell_items)
-            gdict = value.__globals__
-            globals_snap = frozenset(
-                (name, _snapshot_attr(gdict[name], seen, _depth + 1))
-                for name in _code_global_names(value.__code__)
-                if name in gdict
-            )
-            return (
-                types.FunctionType,
-                obj_id,
-                cells,
-                _snapshot_attr(value.__defaults__, seen, _depth + 1),
-                _snapshot_attr(value.__kwdefaults__, seen, _depth + 1),
-                _snapshot_attr(value.__dict__, seen, _depth + 1)
-                if value.__dict__
-                else None,
-                globals_snap,
-            )
-        finally:
-            seen.remove(obj_id)
-    closure = getattr(value, "__closure__", None)
-    if closure is not None:
-        seen = set() if _seen is None else _seen
-        obj_id = id(value)
-        if obj_id in seen:
-            return ("cycle", obj_id)
-        seen.add(obj_id)
-        try:
-            cells = []
-            for cell in closure:
-                try:
-                    cells.append(_snapshot_attr(cell.cell_contents, seen, _depth + 1))
-                except ValueError:
-                    cells.append(("empty_cell",))
-            return (type(value), obj_id, tuple(cells))
         finally:
             seen.remove(obj_id)
     seen = set() if _seen is None else _seen
+    if callable(value):
+        obj_id = id(value)
+        if obj_id in seen:
+            return ("cycle", obj_id)
+        seen.add(obj_id)
+        try:
+            fp_hook = getattr(value, "configuration_fingerprint", None)
+            if callable(fp_hook):
+                return (
+                    type(value),
+                    obj_id,
+                    "__configuration_fingerprint__",
+                    _snapshot_attr(fp_hook(), seen, _depth + 1),
+                )
+            bound_self = getattr(value, "__self__", None)
+            bound_func = getattr(value, "__func__", None)
+            if bound_self is not None and bound_func is not None:
+                owner_fp = getattr(bound_self, "configuration_fingerprint", None)
+                if callable(owner_fp):
+                    return (
+                        type(value),
+                        id(bound_self),
+                        id(bound_func),
+                        "__configuration_fingerprint__",
+                        _snapshot_attr(owner_fp(), seen, _depth + 1),
+                    )
+                return _OpaqueValue()
+            if isinstance(value, functools.partial):
+                return (
+                    functools.partial,
+                    _snapshot_attr(value.func, seen, _depth + 1),
+                    _snapshot_attr(value.args, seen, _depth + 1),
+                    _snapshot_attr(value.keywords, seen, _depth + 1),
+                )
+            if _is_builtin_power_hardening(value):
+                cells = tuple(
+                    _snapshot_attr(cell.cell_contents, seen, _depth + 1)
+                    for cell in (value.__closure__ or ())
+                )
+                return (types.FunctionType, value.__code__, cells)
+            backend_meta = getattr(value, "__simcoon_backend__", None)
+            if (
+                isinstance(backend_meta, dict)
+                and "name" in backend_meta
+                and "laws" in backend_meta
+            ):
+                return (
+                    "simcoon_backend",
+                    obj_id,
+                    _snapshot_attr(backend_meta, seen, _depth + 1),
+                )
+            sim_mod = sys.modules.get("simcoon")
+            if sim_mod is not None and value is getattr(sim_mod, "umat", None):
+                return ("simcoon.umat", obj_id)
+            return _OpaqueValue()
+        finally:
+            seen.remove(obj_id)
     return _snapshot_object_state(value, seen, _depth + 1)
 
 
@@ -1824,6 +1866,27 @@ class NonLinear(Problem):
                 "increment_solver requires a static Force problem without "
                 "line search, step filters or evolving constraints"
             )
+        norm_type = self.nr_parameters["norm_type"]
+        if norm_type is not None:
+            if isinstance(norm_type, (bool, np.bool_)) or not isinstance(
+                norm_type, (int, float, np.integer, np.floating)
+            ):
+                raise ValueError(
+                    "increment_solver requires a valid vector norm order "
+                    "(None, inf, or >= 1)"
+                )
+            try:
+                order = float(norm_type)
+            except OverflowError as exc:
+                raise ValueError(
+                    "increment_solver requires a valid vector norm order "
+                    "(None, inf, or >= 1)"
+                ) from exc
+            if np.isnan(order) or order < 1.0:
+                raise ValueError(
+                    "increment_solver requires a valid vector norm order "
+                    "(None, inf, or >= 1)"
+                )
         err0 = self.nr_parameters["err0"]
         if err0 is not None:
             try:
@@ -1927,6 +1990,13 @@ class NonLinear(Problem):
         if expected is None:
             return
         current = self._model_fingerprint() if fingerprint is None else fingerprint
+        if _has_opaque(expected):
+            raise RuntimeError(
+                "Model or material configuration cannot be verified for "
+                "IncrementAssembly reuse because it contains an opaque "
+                "callable or dependency; implement configuration_fingerprint() "
+                "or use host iterations"
+            )
         if expected != current:
             raise RuntimeError(
                 "Model or material configuration changed while an external "
@@ -2137,7 +2207,9 @@ class NonLinear(Problem):
             intervening stage run with another solver or host iterations.
             Changing the model or material configuration while an external
             :class:`~fedoo.core.increment.IncrementAssembly` is active requires
-            :meth:`reset` first.
+            :meth:`reset` first. Models containing custom callables or opaque
+            dependencies must implement a ``configuration_fingerprint()``
+            method to enable cached or resident solver reuse.
         increment_solver_options : dict, optional
             Keyword arguments for a named factory, e.g. ``{"device": "cpu"}``.
         """
@@ -2208,10 +2280,12 @@ class NonLinear(Problem):
             solver_name = increment_solver.lower()
             options = dict(increment_solver_options or {})
             freezable, frozen_options = _freeze_option(options)
+            cacheable_model = not _has_opaque(fingerprint)
             cached = self._named_increment_solver
             if (
                 cached is not None
                 and freezable
+                and cacheable_model
                 and cached[0] == solver_name
                 and cached[1] == frozen_options
                 and cached[2] == fingerprint
@@ -2231,7 +2305,7 @@ class NonLinear(Problem):
                         "is active; pass the active increment_solver or reset the problem first"
                     )
                 increment_solver = resolved
-                if increment_solver is not None and freezable:
+                if increment_solver is not None and freezable and cacheable_model:
                     pending_cache = (solver_name, frozen_options, increment_solver)
                 else:
                     clear_cache = True
@@ -2292,6 +2366,8 @@ class NonLinear(Problem):
                 if validate_reuse is not None:
                     validate_reuse(self)
 
+        if resident is not None and not active_resident:
+            self._check_resident_state()
         if clear_cache:
             self._named_increment_solver = None
 

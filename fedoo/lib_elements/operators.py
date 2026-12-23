@@ -131,13 +131,20 @@ def _eval_det(dn_flat, n_pts, elem_coords, ndim):
     jac = (dn_flat @ elem_coords.transpose(1, 0, 2).reshape(n_nodes, -1)).reshape(
         n_pts, ndim, -1, ndim
     )
+    # Also compute scale-safe row-normalized determinant so extreme coordinate
+    # rescaling (e.g. 2**-600) cannot underflow det_scale to 0.
+    jac_m = jac.transpose(2, 0, 1, 3)  # (n_elm, n_pts, ndim, ndim)
+    row_max = np.max(np.abs(jac_m), axis=-1, keepdims=True)
+    if not np.isfinite(row_max).all() or np.any(row_max == 0.0):
+        return None, None, None
+    unit = jac_m / row_max
+    unit_scale = np.prod(np.linalg.norm(unit, axis=-1), axis=-1)
     if ndim == 2:
         det = (jac[:, 0, :, 0] * jac[:, 1, :, 1] - jac[:, 0, :, 1] * jac[:, 1, :, 0]).T
-        scale = (
-            np.hypot(jac[:, 0, :, 0], jac[:, 0, :, 1])
-            * np.hypot(jac[:, 1, :, 0], jac[:, 1, :, 1])
-        ).T
-        return det, scale
+        unit_det = unit[:, :, 0, 0] * unit[:, :, 1, 1] - (
+            unit[:, :, 0, 1] * unit[:, :, 1, 0]
+        )
+        return det, unit_det, unit_scale
     det = (
         jac[:, 0, :, 0]
         * (jac[:, 1, :, 1] * jac[:, 2, :, 2] - jac[:, 1, :, 2] * jac[:, 2, :, 1])
@@ -146,19 +153,40 @@ def _eval_det(dn_flat, n_pts, elem_coords, ndim):
         + jac[:, 0, :, 2]
         * (jac[:, 1, :, 0] * jac[:, 2, :, 1] - jac[:, 1, :, 1] * jac[:, 2, :, 0])
     ).T
-    scale = (
-        np.linalg.norm(jac[:, 0], axis=-1)
-        * np.linalg.norm(jac[:, 1], axis=-1)
-        * np.linalg.norm(jac[:, 2], axis=-1)
-    ).T
-    return det, scale
+    unit_det = (
+        unit[:, :, 0, 0]
+        * (unit[:, :, 1, 1] * unit[:, :, 2, 2] - unit[:, :, 1, 2] * unit[:, :, 2, 1])
+        - unit[:, :, 0, 1]
+        * (unit[:, :, 1, 0] * unit[:, :, 2, 2] - unit[:, :, 1, 2] * unit[:, :, 2, 0])
+        + unit[:, :, 0, 2]
+        * (unit[:, :, 1, 0] * unit[:, :, 2, 1] - unit[:, :, 1, 1] * unit[:, :, 2, 0])
+    )
+    return det, unit_det, unit_scale
 
 
-def _normalize_det_sign(det, scale, ndim):
+def _jacobian_rank_ok(jac):
+    """Check full rank after normalizing each Jacobian row to unit max-norm."""
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        row_max = np.max(np.abs(jac), axis=-1, keepdims=True)
+        if not np.isfinite(row_max).all() or np.any(row_max == 0.0):
+            return False
+        unit = jac / row_max
+        unit_det = np.linalg.det(unit)
+        unit_scale = np.prod(np.linalg.norm(unit, axis=-1), axis=-1)
+        return bool(
+            np.isfinite(unit_det).all()
+            and np.isfinite(unit_scale).all()
+            and np.all(np.abs(unit_det) > 1e-12 * unit_scale)
+        )
+
+
+def _normalize_det_sign(det, unit_det, unit_scale, ndim):
     if (
-        not np.isfinite(det).all()
-        or not np.isfinite(scale).all()
-        or np.any(np.abs(det) <= 1e-12 * scale)
+        det is None
+        or not np.isfinite(det).all()
+        or not np.isfinite(unit_det).all()
+        or not np.isfinite(unit_scale).all()
+        or np.any(np.abs(unit_det) <= 1e-12 * unit_scale)
         or np.any(det == 0.0)
     ):
         return None
@@ -177,13 +205,16 @@ def _tensor_jacobian_valid(geom_cls, elem_coords, ndim, deg, max_depth=6):
     _, l2b, s_left, s_right = _tensor_ops_1d(deg)
     dn_flat, n_pts = _tensor_dn_flat(geom_cls, ndim, deg)
     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-        det, scale = _eval_det(dn_flat, n_pts, elem_coords, ndim)
-    det = _normalize_det_sign(det, scale, ndim)
+        det, unit_det, unit_scale = _eval_det(dn_flat, n_pts, elem_coords, ndim)
+    det = _normalize_det_sign(det, unit_det, unit_scale, ndim)
     if det is None:
         return False
+    det = det / np.max(det, axis=1, keepdims=True)
     bern = det.reshape((-1,) + (deg + 1,) * ndim)
     for axis in range(1, ndim + 1):
         bern = np.moveaxis(np.tensordot(bern, l2b, axes=([axis], [1])), -1, axis)
+    if not np.isfinite(bern).all():
+        return False
     axes = tuple(range(1, ndim + 1))
     ambiguous = bern[bern.min(axis=axes) <= 0.0]
     if len(ambiguous) == 0:
@@ -211,11 +242,14 @@ def _simplex_jacobian_valid(geom_cls, elem_coords, ndim, deg, max_depth=5):
         return True
     dn_flat, n_pts, l2b_t, corners, splits = _simplex_ops(geom_cls, ndim, deg)
     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-        det, scale = _eval_det(dn_flat, n_pts, elem_coords, ndim)
-    det = _normalize_det_sign(det, scale, ndim)
+        det, unit_det, unit_scale = _eval_det(dn_flat, n_pts, elem_coords, ndim)
+    det = _normalize_det_sign(det, unit_det, unit_scale, ndim)
     if det is None:
         return False
+    det = det / np.max(det, axis=1, keepdims=True)
     bern = det @ l2b_t
+    if not np.isfinite(bern).all():
+        return False
     ambiguous = bern[bern.min(axis=1) <= 0.0]
     if len(ambiguous) == 0:
         return True
@@ -286,13 +320,22 @@ def element_operators(elm_type, nodes, elements, n_elm_gp=None):
         e2x, e2y = x[2] - x[0], y[2] - y[0]
         with np.errstate(over="ignore", under="ignore", invalid="ignore"):
             det = e1x * e2y - e1y * e2x
-            det_scale = np.hypot(e1x, e1y) * np.hypot(e2x, e2y)
+            s1 = np.maximum(np.abs(e1x), np.abs(e1y))
+            s2 = np.maximum(np.abs(e2x), np.abs(e2y))
             if (
                 not np.isfinite(det).all()
-                or not np.isfinite(det_scale).all()
+                or not np.isfinite(s1).all()
+                or not np.isfinite(s2).all()
+                or np.any(s1 == 0.0)
+                or np.any(s2 == 0.0)
                 or np.any(det == 0.0)
-                or np.any(np.abs(det) <= 1e-12 * det_scale)
             ):
+                raise ValueError("Invalid element Jacobian")
+            u1x, u1y = e1x / s1, e1y / s1
+            u2x, u2y = e2x / s2, e2y / s2
+            unit_det = u1x * u2y - u1y * u2x
+            unit_scale = np.hypot(u1x, u1y) * np.hypot(u2x, u2y)
+            if np.any(np.abs(unit_det) <= 1e-12 * unit_scale):
                 raise ValueError("Invalid element Jacobian")
             grad = np.empty((2, 3, len(cells)))
             grad[0] = y[1] - y[2], y[2] - y[0], y[0] - y[1]
@@ -313,7 +356,8 @@ def element_operators(elm_type, nodes, elements, n_elm_gp=None):
         raise ValueError("Singular element Jacobian") from error
     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
         signed_det = np.linalg.det(rule.jacobian_matrix)
-        det_scale = np.prod(np.linalg.norm(rule.jacobian_matrix, axis=-1), axis=-1)
+    if not _jacobian_rank_ok(rule.jacobian_matrix):
+        raise ValueError("Invalid element Jacobian")
     if family == "tensor":
         if not _tensor_jacobian_valid(geom_cls, elem_coords, coordinates.shape[1], deg):
             raise ValueError("Invalid element Jacobian")
@@ -324,10 +368,9 @@ def element_operators(elm_type, nodes, elements, n_elm_gp=None):
             raise ValueError("Invalid element Jacobian")
     if (
         not np.isfinite(rule.detJ).all()
+        or np.any(rule.detJ <= 0.0)
         or not np.isfinite(signed_det).all()
-        or not np.isfinite(det_scale).all()
         or np.any(signed_det == 0.0)
-        or np.any(np.abs(signed_det) <= 1e-12 * det_scale)
         or (coordinates.shape[1] == 3 and np.any(signed_det < 0))
         or (
             coordinates.shape[1] == 2
@@ -340,10 +383,6 @@ def element_operators(elm_type, nodes, elements, n_elm_gp=None):
             rule.inv_jacobian_matrix @ rule.shape_function_derivative_gp
         ).swapaxes(0, 1)
         weights = (rule.detJ * rule.w_pg).T
-    if (
-        not np.isfinite(gradients).all()
-        or not np.isfinite(weights).all()
-        or np.any(weights <= 0.0)
-    ):
+    if not np.isfinite(gradients).all() or not np.isfinite(weights).all():
         raise ValueError("Invalid element Jacobian")
     return gradients, weights

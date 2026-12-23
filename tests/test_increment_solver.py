@@ -1314,7 +1314,7 @@ def test_mutable_bound_method_and_closure_hardening_detected():
     res_bm = TrackedResident(pb_bm)
     pb_bm.change_assembly(res_bm, update=False)
     hard.modulus = 1000.0
-    with pytest.raises(RuntimeError, match="configuration changed"):
+    with pytest.raises(RuntimeError, match="opaque|cannot be verified"):
         pb_bm.nlsolve(
             dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res_bm
         )
@@ -1435,12 +1435,13 @@ def test_mutable_function_defaults_and_private_slots_detected():
     res1 = TrackedResident(pb1)
     pb1.change_assembly(res1, update=False)
     state[0] = 1000.0
-    with pytest.raises(RuntimeError, match="configuration changed"):
+    with pytest.raises(RuntimeError, match="opaque|cannot be verified"):
         pb1.nlsolve(
             dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res1
         )
 
-    # 2) Name-mangled private __slots__ on bound-method hardening object.
+    # 2) Name-mangled private __slots__ on bound-method hardening object without
+    # configuration_fingerprint() is rejected as opaque.
     class PrivateSlottedHardening:
         __slots__ = ("__modulus",)
 
@@ -1473,7 +1474,7 @@ def test_mutable_function_defaults_and_private_slots_detected():
     res2 = TrackedResident(pb2)
     pb2.change_assembly(res2, update=False)
     slotted.set_modulus(1000.0)
-    with pytest.raises(RuntimeError, match="configuration changed"):
+    with pytest.raises(RuntimeError, match="opaque|cannot be verified"):
         pb2.nlsolve(
             dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res2
         )
@@ -1541,9 +1542,10 @@ def test_slotted_constitutive_law_and_module_global_hardening_detected():
     force = ref.get_ext_forces().copy()
     TrackedResident = _tracked_resident_class(solution, force)
 
-    # 1) Slotted ConstitutiveLaw subclass catches slot mutation.
+    # 1) Slotted ConstitutiveLaw subclass catches slot and class-attribute mutations.
     class SlottedElastic(fd.constitutivelaw.ElasticIsotrop):
         __slots__ = ("_slotted_E",)
+        SCALE = 1.0
 
         def __init__(self, E, nu):
             super().__init__(E, nu)
@@ -1565,8 +1567,18 @@ def test_slotted_constitutive_law_and_module_global_hardening_detected():
         pb_s.nlsolve(
             dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res_s
         )
+    law_s._slotted_E = 1e3
+    SlottedElastic.SCALE = 2.0
+    try:
+        with pytest.raises(RuntimeError, match="configuration changed"):
+            pb_s.nlsolve(
+                dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res_s
+            )
+    finally:
+        SlottedElastic.SCALE = 1.0
 
-    # 2) Hardening function reading a mutable module-level global is detected.
+    # 2) Hardening function reading a mutable module-level global without
+    # configuration_fingerprint() is rejected as opaque.
     _GLOBAL_HARDENING_MODULUS = 100.0
     try:
         mesh_g = fd.mesh.rectangle_mesh(3, 3, elm_type="tri3")
@@ -1585,9 +1597,189 @@ def test_slotted_constitutive_law_and_module_global_hardening_detected():
         res_g = TrackedResident(pb_g)
         pb_g.change_assembly(res_g, update=False)
         _GLOBAL_HARDENING_MODULUS = 1000.0
-        with pytest.raises(RuntimeError, match="configuration changed"):
+        with pytest.raises(RuntimeError, match="opaque|cannot be verified"):
             pb_g.nlsolve(
                 dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res_g
             )
     finally:
         _GLOBAL_HARDENING_MODULUS = 100.0
+
+
+def test_opaque_module_hardening_rejected_and_configuration_fingerprint_opt_in(
+    monkeypatch,
+):
+    import types
+
+    cfg = types.ModuleType("cfg_hardening_test")
+    cfg.H = 100.0
+
+    def mod_harden(p):
+        return cfg.H * np.asarray(p)
+
+    def mod_dharden(p):
+        return np.full_like(np.asarray(p, dtype=float), cfg.H)
+
+    fd.ModelingSpace("2Dplane")
+    mesh = fd.mesh.rectangle_mesh(3, 3, elm_type="tri3")
+    ep_ref = fd.constitutivelaw.ElastoPlasticity(1e3, 0.3, 10.0)
+    ep_ref.set_hardening_function(
+        "user", hardening_function=mod_harden, hardening_function_derivative=mod_dharden
+    )
+    pb_ref = fd.problem.NonLinear(
+        fd.Assembly.create(fd.weakform.StressEquilibrium(ep_ref), mesh, n_elm_gp=1)
+    )
+    pb_ref.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
+    pb_ref.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 1e-2)
+    pb_ref.set_nr_criterion("Force")
+    pb_ref.nlsolve(t0=0.0, dt=0.5, tmax=0.5, update_dt=False, print_info=0)
+    sol = pb_ref.get_dof_solution().copy()
+    force = pb_ref.get_ext_forces().copy()
+
+    class ReplayResident(IncrementAssembly):
+        def solve_trial(self, pb, limit, tolerance):
+            self.force = force
+            return sol, 1
+
+        def internal_force(self):
+            return self.force
+
+        def accept(self, pb):
+            return {}
+
+    # 1) Without configuration_fingerprint(), reading cfg.H is rejected on resident reuse.
+    ep_opaque = fd.constitutivelaw.ElastoPlasticity(1e3, 0.3, 10.0)
+    ep_opaque.set_hardening_function(
+        "user", hardening_function=mod_harden, hardening_function_derivative=mod_dharden
+    )
+    pb_opaque = fd.problem.NonLinear(
+        fd.Assembly.create(fd.weakform.StressEquilibrium(ep_opaque), mesh, n_elm_gp=1)
+    )
+    pb_opaque.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
+    pb_opaque.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 1e-2)
+    pb_opaque.set_nr_criterion("Force")
+    res_opaque = ReplayResident(pb_opaque)
+    pb_opaque.change_assembly(res_opaque, update=False)
+    with pytest.raises(RuntimeError, match="opaque|cannot be verified"):
+        pb_opaque.nlsolve(
+            t0=0.0,
+            dt=0.5,
+            tmax=0.5,
+            update_dt=False,
+            print_info=0,
+            increment_solver=res_opaque,
+        )
+
+    # 2) Named non-resident solver is NOT silently cached across stages when an
+    # opaque dependency is present (factory is re-invoked on stage 2).
+    pb_ref.nlsolve(t0=0.5, dt=0.5, tmax=1.0, update_dt=False, print_info=0)
+    sol2 = pb_ref.get_dof_solution().copy()
+    factory_calls = []
+
+    def opaque_factory(problem, **options):
+        factory_calls.append(len(factory_calls))
+        target = sol if len(factory_calls) == 1 else sol2
+        return lambda p, m, t, _u=target: (_u, 1)
+
+    monkeypatch.setattr(
+        "fedoo.problem.non_linear._load_solver", lambda group, name: opaque_factory
+    )
+    ep_named = fd.constitutivelaw.ElastoPlasticity(1e3, 0.3, 10.0)
+    ep_named.set_hardening_function(
+        "user", hardening_function=mod_harden, hardening_function_derivative=mod_dharden
+    )
+    pb_named = fd.problem.NonLinear(
+        fd.Assembly.create(fd.weakform.StressEquilibrium(ep_named), mesh, n_elm_gp=1)
+    )
+    pb_named.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
+    pb_named.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 1e-2)
+    pb_named.set_nr_criterion("Force")
+    pb_named.nlsolve(
+        t0=0.0,
+        dt=0.5,
+        tmax=0.5,
+        update_dt=False,
+        print_info=0,
+        increment_solver="opaque_test",
+    )
+    pb_named.nlsolve(
+        t0=0.5,
+        dt=0.5,
+        tmax=1.0,
+        update_dt=False,
+        print_info=0,
+        increment_solver="opaque_test",
+    )
+    assert len(factory_calls) == 2
+
+    # 3) With explicit configuration_fingerprint(), unchanged reuse works and
+    # mutating cfg.H between stages is detected and rejected.
+    class FingerprintedHardening:
+        def __init__(self, module):
+            self._mod = module
+
+        def configuration_fingerprint(self):
+            return (float(self._mod.H),)
+
+        def value(self, p):
+            return self._mod.H * np.asarray(p)
+
+        def deriv(self, p):
+            return np.full_like(np.asarray(p, dtype=float), self._mod.H)
+
+    ep_fp = fd.constitutivelaw.ElastoPlasticity(1e3, 0.3, 10.0)
+    fp_hard = FingerprintedHardening(cfg)
+    ep_fp.set_hardening_function(
+        "user",
+        hardening_function=fp_hard.value,
+        hardening_function_derivative=fp_hard.deriv,
+    )
+    pb_fp = fd.problem.NonLinear(
+        fd.Assembly.create(fd.weakform.StressEquilibrium(ep_fp), mesh, n_elm_gp=1)
+    )
+    pb_fp.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
+    pb_fp.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 1e-2)
+    pb_fp.set_nr_criterion("Force")
+    res_fp = ReplayResident(pb_fp)
+    pb_fp.change_assembly(res_fp, update=False)
+    pb_fp.nlsolve(
+        t0=0.0, dt=0.5, tmax=0.5, update_dt=False, print_info=0, increment_solver=res_fp
+    )
+    cfg.H = 1000.0
+    with pytest.raises(RuntimeError, match="configuration changed"):
+        pb_fp.nlsolve(
+            t0=0.5,
+            dt=0.5,
+            tmax=1.0,
+            update_dt=False,
+            print_info=0,
+            increment_solver=res_fp,
+        )
+
+
+def test_external_solver_rejects_invalid_norm_type():
+    ref = plate()
+    exact = solve(ref)
+
+    for bad_norm in (-1, -np.inf, 0, 0.5, np.nan, True, "fro", 10**400):
+        pb = plate()
+        pb.nr_parameters["norm_type"] = bad_norm
+        with pytest.raises(ValueError, match="norm order"):
+            pb.nlsolve(
+                dt=0.5,
+                tmax=1.0,
+                update_dt=False,
+                print_info=0,
+                increment_solver=lambda p, m, t: (np.full(p.n_dof, 1000.0), 1),
+            )
+
+    for good_norm in (None, 1, 2, np.inf):
+        pb = plate()
+        pb.nr_parameters["norm_type"] = good_norm
+        pb.nlsolve(
+            dt=1.0,
+            tmax=1.0,
+            update_dt=False,
+            print_info=0,
+            increment_solver=lambda p, m, t: (exact, 1),
+        )
+        np.testing.assert_allclose(pb.get_dof_solution(), exact, atol=1e-12)
