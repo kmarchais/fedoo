@@ -138,3 +138,60 @@ def material_key(law):
             None if info is None else (info.name, info.standard_umats, info.devices),
         )
     return cls, id(law), _key(values)
+
+
+def model_key(source, nlgeom, parameters):
+    """Snapshot mesh, weak form and law setup, excluding evolving history."""
+
+    def geometry(value):
+        if value is None:
+            value = nlgeom
+        if isinstance(value, bool):
+            return "UL" if value else False
+        if isinstance(value, str) and value.upper() in ("UL", "TL"):
+            return value.upper()
+        return value
+
+    def leaves(obj):
+        return obj.iter_leaf() if hasattr(obj, "iter_leaf") else (obj,)
+
+    def form_key(form):
+        return (
+            id(form),
+            _key(geometry(getattr(form, "nlgeom", None))),
+            _key(getattr(form, "incompressibility", None)),
+            _key(getattr(form, "_corate", getattr(form, "corate", None))),
+            _key(getattr(form, "convert_tangent", None)),
+            material_key(getattr(form, "constitutivelaw", None)),
+        )
+
+    def attributes(obj, *names):
+        return tuple(_key(getattr(obj, name, None)) for name in names)
+
+    def assembly_key(leaf):
+        mesh = getattr(leaf, "mesh", None)
+        return (
+            id(leaf),
+            id(mesh),
+            attributes(mesh, "elm_type", "nodes", "elements"),
+            attributes(
+                leaf,
+                "elm_type",
+                "n_elm_gp",
+                "mesh_change",
+                "mat_lumping",
+                "_initial_statev_components",
+            ),
+            tuple(map(form_key, leaves(getattr(leaf, "weakform", None)))),
+        )
+
+    try:
+        return (
+            id(source),
+            tuple(map(assembly_key, leaves(source))),
+            _key(geometry(nlgeom)),
+            _key(parameters["criterion"]),
+            _key(parameters["norm_type"]),
+        )
+    except Unverifiable:
+        return None

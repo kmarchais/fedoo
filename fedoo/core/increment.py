@@ -195,6 +195,29 @@ def displacement_data(problem, *, skip_unchanged=False):
     return fixed, load, target
 
 
+def _checked_vector(values, size, label, kinds="fiu"):
+    """Validate before discarding masks or casting to Fedoo's force precision."""
+    if isinstance(values, np.ma.MaskedArray):
+        raise ValueError(f"Invalid {label}: masked arrays are not allowed")
+    vector = np.asarray(values)
+    if vector.shape != (size,) or vector.dtype.kind not in kinds:
+        raise ValueError(f"Invalid {label}")
+    vector = vector.astype(float, copy=False)
+    if not np.isfinite(vector).all():
+        raise ValueError(f"Invalid {label}")
+    return vector
+
+
+def _initial_field(value):
+    if isinstance(value, FieldLoader):
+        return "loader", id(value)
+    array = np.asarray(value)
+    if array.dtype.hasobject:
+        return array.shape, array.dtype, id(value)
+    data = np.ascontiguousarray(array).ravel()
+    return array.shape, array.dtype, hashlib.blake2b(data, digest_size=16).digest()
+
+
 class IncrementAssembly(AssemblyBase):
     """Provide trial forces and committed fields to a static displacement problem.
 
@@ -211,35 +234,15 @@ class IncrementAssembly(AssemblyBase):
                 "IncrementAssembly subclasses must override accept(), not commit()"
             )
 
-    @staticmethod
-    def _capture_initial_state(source, problem):
-        comps = frozenset(getattr(source, "_initial_statev_components", ()) or ())
-        sv_items = []
-        for key, value in sorted(source.sv.items()):
-            if isinstance(value, FieldLoader):
-                sv_items.append((key, "loader", id(value)))
-            else:
-                arr = np.asarray(value)
-                if arr.dtype.hasobject:
-                    sv_items.append((key, arr.shape, str(arr.dtype), id(value)))
-                else:
-                    buf = memoryview(np.ascontiguousarray(arr).ravel()).cast("B")
-                    sv_items.append(
-                        (
-                            key,
-                            arr.shape,
-                            str(arr.dtype),
-                            hashlib.blake2b(buf, digest_size=16).digest(),
-                        )
-                    )
-        u = np.asarray(problem.get_dof_solution())
-        u_buf = memoryview(np.ascontiguousarray(u).ravel()).cast("B")
-        u_hash = (
-            u.shape,
-            str(u.dtype),
-            hashlib.blake2b(u_buf, digest_size=16).digest(),
+    def _capture_initial_state(self):
+        fields = self.source.sv
+        if isinstance(fields, _Fields):
+            fields = fields.data  # Never materialize lazy output to check its identity.
+        return (
+            frozenset(getattr(self.source, "_initial_statev_components", ()) or ()),
+            {k: _initial_field(v) for k, v in fields.items()},
+            _initial_field(self.problem.get_dof_solution()),
         )
-        return (comps, tuple(sv_items), u_hash)
 
     def __init__(self, problem):
         self.problem = problem
@@ -250,25 +253,21 @@ class IncrementAssembly(AssemblyBase):
         )
         super().__init__(space=self.source.space)
         self.mesh = self.source.mesh
-        self.committed = self.global_vector = np.zeros(problem.n_dof)
-        self.pending = False
-        self._trial_displacement = None
-        self._reset_epoch = getattr(problem, "_reset_epoch", 0)
-        self._expected_iter = getattr(problem, "_NonLinear__iter", 0)
+        self.committed = np.zeros(problem.n_dof)
+        self._clear_trial()
+        self._reset_epoch = problem._reset_epoch
+        self._expected_iter = problem.n_iter
         self._used = False
-        self._initial_state = self._capture_initial_state(self.source, problem)
-        self._model_fingerprint = (
-            problem._model_fingerprint(self.source)
-            if hasattr(problem, "_model_fingerprint")
-            else None
-        )
+        self._retained_options = None
+        self._initial_state = self._capture_initial_state()
+        self._model_fingerprint = problem._model_fingerprint(self.source)
 
     def __getattr__(self, name):
         return getattr(self.source, name)
 
     def initialize(self, pb):
         a = self.source
-        if self._capture_initial_state(a, pb) != self._initial_state:
+        if self._capture_initial_state() != self._initial_state:
             raise RuntimeError(
                 "Initial material or displacement state changed after "
                 "IncrementAssembly installation; reset the problem first"
@@ -291,23 +290,12 @@ class IncrementAssembly(AssemblyBase):
         self.to_start(pb)
         displacement, count = self.solve_trial(pb, limit, tolerance)
         if displacement is None:
-            self._trial_displacement = None
-            self.pending = False
             return None, count
-        if isinstance(displacement, np.ma.MaskedArray):
-            raise ValueError(
-                "Invalid external displacement: masked arrays are not allowed"
-            )
-        trial = np.asarray(displacement)
-        if (
-            trial.shape != (pb.n_dof,)
-            or trial.dtype.kind not in "fiu"
-            or not np.isfinite(trial).all()
-        ):
-            raise ValueError("Invalid external displacement")
-        self._trial_displacement = np.array(trial, dtype=np.float64, copy=True)
+        trial = _checked_vector(displacement, pb.n_dof, "external displacement")
+        # A wrapper may modify its result. Keep an independent comparison copy.
+        self._trial_displacement = trial.copy()
         self.pending = True
-        return self._trial_displacement.copy(), count
+        return trial.copy(), count
 
     def solve_trial(self, pb, limit, tolerance):
         """Return total displacement (None on nonconvergence) and iteration count."""
@@ -320,18 +308,9 @@ class IncrementAssembly(AssemblyBase):
     def update(self, pb, compute="all"):
         if not self.pending or compute != "vector":
             raise RuntimeError("The external solver supports vector updates only")
-        force_raw = self.internal_force()
-        if isinstance(force_raw, np.ma.MaskedArray):
-            raise ValueError(
-                "Invalid trial internal forces: masked arrays are not allowed"
-            )
-        raw = np.asarray(force_raw)
-        if raw.shape != self.committed.shape or raw.dtype.kind not in "fi":
-            raise ValueError("Invalid trial internal forces")
-        forces = np.asarray(raw, dtype=np.float64)
-        if not np.isfinite(forces).all():
-            raise ValueError("Invalid trial internal forces")
-        self.global_vector = -forces
+        self.global_vector = -_checked_vector(
+            self.internal_force(), pb.n_dof, "trial internal forces", "fi"
+        )
 
     def accept(self, pb):
         """Commit the provider's trial and return its output fields.
@@ -359,22 +338,23 @@ class IncrementAssembly(AssemblyBase):
             self.source.sv_start = sv_start_backup
             raise
         self.committed = forces
-        self.pending = False
-        self._trial_displacement = None
         self._used = True
+        self._clear_trial()
 
-    def to_start(self, pb):
+    def _clear_trial(self):
         self.global_vector = self.committed
         self.pending = False
         self._trial_displacement = None
+
+    def to_start(self, pb):
+        self._clear_trial()
 
     def rollback(self, pb):
         """Override to release trial buffers, then call the base method."""
         self.to_start(pb)
 
     def reset(self):
-        self.committed = self.global_vector = np.zeros(self.problem.n_dof)
-        self.pending = False
-        self._trial_displacement = None
+        self.committed = np.zeros(self.problem.n_dof)
+        self._clear_trial()
         self.source.reset()
         self.problem.change_assembly(self.source, update=False)
