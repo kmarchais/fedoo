@@ -2403,3 +2403,44 @@ def test_cached_named_solver_isolates_and_revalidates_retained_options(monkeypat
     )
     assert len(fp_factory_calls) == 2
     assert fp_observed == ["fp64", "fp64"]
+
+
+@pytest.mark.parametrize("between_stages", [False, True])
+def test_wrapped_resident_rechecks_retained_options(monkeypatch, between_stages):
+    import functools
+
+    class Config:
+        precision = "fp64"
+
+        def configuration_fingerprint(self):
+            return self.precision
+
+    ref = plate()
+    solution = solve(ref)
+    Resident = _tracked_resident_class(solution, ref.get_ext_forces().copy())
+
+    def factory(problem, cfg):
+        resident = Resident(problem)
+        resident.cfg = cfg
+        problem.change_assembly(resident, update=False)
+        return functools.partial(resident)
+
+    monkeypatch.setattr("fedoo.problem.non_linear._load_solver", lambda *_: factory)
+    pb = plate()
+    options = dict(
+        increment_solver="wrapped", increment_solver_options={"cfg": Config()}
+    )
+    step = dict(dt=0.5, update_dt=False, print_info=0)
+
+    def mutate(problem):
+        problem.assembly.cfg.precision = "fp32"
+
+    if between_stages:
+        pb.nlsolve(t0=0.0, tmax=0.5, **step, **options)
+        mutate(pb)
+        options = dict(increment_solver=pb.assembly, t0=0.5)
+    else:
+        options.update(callback=mutate, exec_callback_at_each_iter=True, t0=0.0)
+    with pytest.raises(RuntimeError, match="options changed"):
+        pb.nlsolve(tmax=1.0, **step, **options)
+    assert pb.assembly.commits == 1

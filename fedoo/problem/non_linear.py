@@ -2250,10 +2250,18 @@ class NonLinear(Problem):
                 "Model or material configuration changed while an external "
                 "IncrementAssembly is active; reset the problem first"
             )
-        cached = self._named_increment_solver
-        if cached is not None and cached[3] is resident:
-            retained_ok, retained_frozen = _freeze_option(cached[4])
-            if not (retained_ok and retained_frozen == cached[1]):
+        retained = vars(resident).get("_retained_options")
+        if retained is not None:
+            expected_opts, passed_opts = retained
+            if isinstance(expected_opts, _OpaqueValue):
+                raise RuntimeError(
+                    "Named increment solver options cannot be verified for "
+                    "IncrementAssembly reuse because they contain an opaque "
+                    "or unfreezable value; implement configuration_fingerprint() "
+                    "or use plain options"
+                )
+            retained_ok, retained_frozen = _freeze_option(passed_opts)
+            if not (retained_ok and retained_frozen == expected_opts):
                 raise RuntimeError(
                     "Named increment solver options changed while an external "
                     "IncrementAssembly is active; reset the problem first"
@@ -2523,7 +2531,8 @@ class NonLinear(Problem):
 
         from fedoo.core.increment import IncrementAssembly
 
-        active_resident = isinstance(self.__assembly, IncrementAssembly)
+        prev_assembly = self.__assembly
+        active_resident = isinstance(prev_assembly, IncrementAssembly)
         need_fingerprint = active_resident or isinstance(increment_solver, str)
         fingerprint = self._model_fingerprint() if need_fingerprint else None
         if active_resident:
@@ -2566,6 +2575,15 @@ class NonLinear(Problem):
                         "is active; pass the active increment_solver or reset the problem first"
                     )
                 increment_solver = resolved
+                # A factory may return a wrapper around the assembly it installed.
+                installed = self.__assembly
+                if installed is not prev_assembly and isinstance(
+                    installed, IncrementAssembly
+                ):
+                    installed._retained_options = (
+                        frozen_options if freezable else _OpaqueValue(),
+                        factory_options,
+                    )
                 if increment_solver is not None and freezable and cacheable_model:
                     pending_cache = (
                         solver_name,
@@ -2632,7 +2650,7 @@ class NonLinear(Problem):
                 if validate_reuse is not None:
                     validate_reuse(self)
 
-        if resident is not None and not active_resident:
+        if resident is not None and resident is not prev_assembly:
             self._check_resident_state()
         if clear_cache:
             self._named_increment_solver = None
