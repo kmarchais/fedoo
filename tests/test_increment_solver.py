@@ -1785,14 +1785,11 @@ def test_external_solver_rejects_invalid_norm_type():
         np.testing.assert_allclose(pb.get_dof_solution(), exact, atol=1e-12)
 
 
-def test_standard_simcoon_providers_pass_resident_install_and_reuse():
-    import simcoon
-
+def _two_stage_eliso_reference():
     fd.ModelingSpace("2Dplane")
     mesh = fd.mesh.rectangle_mesh(3, 3, elm_type="tri3")
     props = np.array([210000.0, 0.3, 0.0])
 
-    # Solve reference host problem at t=0.5 and t=1.0.
     pb_ref = fd.problem.NonLinear(
         fd.Assembly.create(
             fd.weakform.StressEquilibrium(fd.constitutivelaw.Simcoon("ELISO", props)),
@@ -1830,28 +1827,27 @@ def test_standard_simcoon_providers_pass_resident_install_and_reuse():
         def accept(self, pb):
             return {}
 
-    def make_provider(meta):
-        def provider(*args, **kwargs):
-            return simcoon.umat(*args, **kwargs)
+    return mesh, props, sol2, TwoStageResident
 
-        provider.__simcoon_backend__ = meta
-        return provider
 
-    mapping_provider = make_provider(
-        {"name": "demo_map", "standard_umats": ["ELISO"], "devices": ("cpu",)}
-    )
-    info_provider = make_provider(
-        simcoon.UmatBackendInfo(
-            name="demo_info", standard_umats=frozenset({"ELISO"}), devices=("cpu",)
-        )
-    )
-    wrong_law_provider = make_provider(
-        {"name": "demo_other", "standard_umats": ["EPICP"], "devices": ("cpu",)}
-    )
+def test_native_simcoon_and_modular_pass_resident_install_and_reuse():
+    import simcoon
 
-    # Both documented metadata forms succeed across multi-stage resident reuse.
-    for prov in (mapping_provider, info_provider, simcoon.umat):
-        law = fd.constitutivelaw.Simcoon("ELISO", props, umat=prov)
+    mesh, props, sol2, TwoStageResident = _two_stage_eliso_reference()
+
+    # Built-in ELISO and modular MODUL laws succeed across two resident stages
+    # under both stock Simcoon 2.7.1 and forked Simcoon.
+    laws = [
+        fd.constitutivelaw.Simcoon("ELISO", props),
+        fd.constitutivelaw.Simcoon("ELISO", props, umat=simcoon.umat),
+        fd.constitutivelaw.Simcoon.from_modular(
+            simcoon.modular.elastic_model(210000.0, 0.3)
+        ),
+        fd.constitutivelaw.Simcoon.from_modular(
+            simcoon.modular.elastic_model(210000.0, 0.3), umat=simcoon.umat
+        ),
+    ]
+    for law in laws:
         pb = fd.problem.NonLinear(
             fd.Assembly.create(fd.weakform.StressEquilibrium(law), mesh, n_elm_gp=1)
         )
@@ -1878,25 +1874,131 @@ def test_standard_simcoon_providers_pass_resident_install_and_reuse():
         )
         np.testing.assert_allclose(pb.get_dof_solution(), sol2, atol=1e-12)
 
-    # Provider that does not declare ELISO in standard_umats is rejected as opaque.
-    law_bad = fd.constitutivelaw.Simcoon("ELISO", props, umat=wrong_law_provider)
-    pb_bad = fd.problem.NonLinear(
-        fd.Assembly.create(fd.weakform.StressEquilibrium(law_bad), mesh, n_elm_gp=1)
+    # Mutating a modular material's elasticity configuration between stages is detected.
+    mod_law = fd.constitutivelaw.Simcoon.from_modular(
+        simcoon.modular.elastic_model(210000.0, 0.3)
     )
-    pb_bad.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
-    pb_bad.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 1e-4)
-    pb_bad.set_nr_criterion("Force")
-    res_bad = TwoStageResident(pb_bad)
-    pb_bad.change_assembly(res_bad, update=False)
-    with pytest.raises(RuntimeError, match="opaque|cannot be verified"):
-        pb_bad.nlsolve(
-            t0=0.0,
+    pb_mod = fd.problem.NonLinear(
+        fd.Assembly.create(fd.weakform.StressEquilibrium(mod_law), mesh, n_elm_gp=1)
+    )
+    pb_mod.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
+    pb_mod.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 1e-4)
+    pb_mod.set_nr_criterion("Force")
+    res_mod = TwoStageResident(pb_mod)
+    pb_mod.change_assembly(res_mod, update=False)
+    pb_mod.nlsolve(
+        t0=0.0,
+        dt=0.5,
+        tmax=0.5,
+        update_dt=False,
+        print_info=0,
+        increment_solver=res_mod,
+    )
+    mod_law.modular_material._elasticity = simcoon.modular.IsotropicElasticity(
+        420000.0, 0.3
+    )
+    with pytest.raises(RuntimeError, match="configuration changed"):
+        pb_mod.nlsolve(
+            t0=0.5,
             dt=0.5,
-            tmax=0.5,
+            tmax=1.0,
             update_dt=False,
             print_info=0,
-            increment_solver=res_bad,
+            increment_solver=res_mod,
         )
+
+
+def test_simcoon_metadata_providers_pass_resident_install_and_reuse():
+    import simcoon
+
+    if not hasattr(simcoon, "UmatBackendInfo"):
+        pytest.skip("Requires Simcoon UmatBackendInfo metadata API")
+
+    mesh, props, sol2, TwoStageResident = _two_stage_eliso_reference()
+
+    def make_provider(meta):
+        def provider(*args, **kwargs):
+            return simcoon.umat(*args, **kwargs)
+
+        provider.__simcoon_backend__ = meta
+        return provider
+
+    mapping_provider = make_provider(
+        {
+            "name": "demo_map",
+            "standard_umats": ["ELISO", "MODUL"],
+            "devices": ("cpu",),
+        }
+    )
+    info_provider = make_provider(
+        simcoon.UmatBackendInfo(
+            name="demo_info",
+            standard_umats=frozenset({"ELISO", "MODUL"}),
+            devices=("cpu",),
+        )
+    )
+    wrong_law_provider = make_provider(
+        {"name": "demo_other", "standard_umats": ["EPICP"], "devices": ("cpu",)}
+    )
+
+    # Both documented metadata forms succeed for ELISO and modular MODUL.
+    for prov in (mapping_provider, info_provider):
+        for law in (
+            fd.constitutivelaw.Simcoon("ELISO", props, umat=prov),
+            fd.constitutivelaw.Simcoon.from_modular(
+                simcoon.modular.elastic_model(210000.0, 0.3), umat=prov
+            ),
+        ):
+            pb = fd.problem.NonLinear(
+                fd.Assembly.create(fd.weakform.StressEquilibrium(law), mesh, n_elm_gp=1)
+            )
+            pb.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
+            pb.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 1e-4)
+            pb.set_nr_criterion("Force")
+            res = TwoStageResident(pb)
+            pb.change_assembly(res, update=False)
+            pb.nlsolve(
+                t0=0.0,
+                dt=0.5,
+                tmax=0.5,
+                update_dt=False,
+                print_info=0,
+                increment_solver=res,
+            )
+            pb.nlsolve(
+                t0=0.5,
+                dt=0.5,
+                tmax=1.0,
+                update_dt=False,
+                print_info=0,
+                increment_solver=res,
+            )
+            np.testing.assert_allclose(pb.get_dof_solution(), sol2, atol=1e-12)
+
+    # Provider that does not declare ELISO or MODUL in standard_umats is rejected as opaque.
+    for law_bad in (
+        fd.constitutivelaw.Simcoon("ELISO", props, umat=wrong_law_provider),
+        fd.constitutivelaw.Simcoon.from_modular(
+            simcoon.modular.elastic_model(210000.0, 0.3), umat=wrong_law_provider
+        ),
+    ):
+        pb_bad = fd.problem.NonLinear(
+            fd.Assembly.create(fd.weakform.StressEquilibrium(law_bad), mesh, n_elm_gp=1)
+        )
+        pb_bad.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
+        pb_bad.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 1e-4)
+        pb_bad.set_nr_criterion("Force")
+        res_bad = TwoStageResident(pb_bad)
+        pb_bad.change_assembly(res_bad, update=False)
+        with pytest.raises(RuntimeError, match="opaque|cannot be verified"):
+            pb_bad.nlsolve(
+                t0=0.0,
+                dt=0.5,
+                tmax=0.5,
+                update_dt=False,
+                print_info=0,
+                increment_solver=res_bad,
+            )
 
 
 def test_class_level_callable_and_callable_dict_subclass_are_rejected(monkeypatch):
@@ -2011,3 +2113,84 @@ def test_class_level_callable_and_callable_dict_subclass_are_rejected(monkeypatc
         pb_dict.nlsolve(
             dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res_dict
         )
+
+    # 3) Callable dict subclass passed in increment_solver_options is NOT cached
+    # unless it provides configuration_fingerprint().
+    seen_settings = []
+
+    def opt_factory(problem, **options):
+        cfg = options["cfg"]
+        seen_settings.append(cfg.modulus)
+        return lambda p, m, t: (p.t_fact * exact, 1)
+
+    monkeypatch.setattr(
+        "fedoo.problem.non_linear._load_solver", lambda group, name: opt_factory
+    )
+    pb_opt = plate()
+    pb_opt.nlsolve(
+        t0=0.0,
+        dt=0.5,
+        tmax=0.5,
+        update_dt=False,
+        print_info=0,
+        increment_solver="opt_test",
+        increment_solver_options={"cfg": CallableDictHardening(1)},
+    )
+    pb_opt.nlsolve(
+        t0=0.5,
+        dt=0.5,
+        tmax=1.0,
+        update_dt=False,
+        print_info=0,
+        increment_solver="opt_test",
+        increment_solver_options={"cfg": CallableDictHardening(2)},
+    )
+    assert seen_settings == [1, 2]
+
+    # With configuration_fingerprint(), equal configs reuse the cache and distinct ones miss.
+    class FingerprintedDictOption(dict):
+        def __init__(self, setting):
+            super().__init__()
+            self.setting = setting
+
+        def configuration_fingerprint(self):
+            return (self.setting,)
+
+    fp_settings = []
+
+    def fp_opt_factory(problem, **options):
+        fp_settings.append(options["cfg"].setting)
+        return lambda p, m, t: (p.t_fact * exact, 1)
+
+    monkeypatch.setattr(
+        "fedoo.problem.non_linear._load_solver", lambda group, name: fp_opt_factory
+    )
+    pb_opt_fp = plate()
+    pb_opt_fp.nlsolve(
+        t0=0.0,
+        dt=0.25,
+        tmax=0.25,
+        update_dt=False,
+        print_info=0,
+        increment_solver="opt_fp_test",
+        increment_solver_options={"cfg": FingerprintedDictOption(1)},
+    )
+    pb_opt_fp.nlsolve(
+        t0=0.25,
+        dt=0.25,
+        tmax=0.5,
+        update_dt=False,
+        print_info=0,
+        increment_solver="opt_fp_test",
+        increment_solver_options={"cfg": FingerprintedDictOption(1)},
+    )
+    pb_opt_fp.nlsolve(
+        t0=0.5,
+        dt=0.5,
+        tmax=1.0,
+        update_dt=False,
+        print_info=0,
+        increment_solver="opt_fp_test",
+        increment_solver_options={"cfg": FingerprintedDictOption(2)},
+    )
+    assert fp_settings == [1, 2]

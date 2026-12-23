@@ -35,35 +35,64 @@ def _scaled_norm(values, norm_type):
     return float(scale * np.linalg.norm(arr / scale, norm_type))
 
 
-def _freeze_option(value):
+def _freeze_option(value, _seen=None, _depth=0):
     """Convert nested plain options into an immutable snapshot for cache keys."""
-    if value is None or isinstance(value, (bool, int, float, str, bytes)):
-        return True, (type(value), value)
-    if isinstance(value, (tuple, list)):
-        items = []
-        for item in value:
-            ok, frozen = _freeze_option(item)
-            if not ok:
+    if _depth > 6:
+        return False, None
+    value_type = type(value)
+    if value is None or value_type in (bool, int, str, bytes):
+        return True, (value_type, value)
+    if value_type is float:
+        if np.isnan(value):
+            return False, None
+        return True, (float, value)
+    if value_type in (tuple, list, set, frozenset, dict):
+        seen = set() if _seen is None else _seen
+        obj_id = id(value)
+        if obj_id in seen:
+            return False, None
+        seen.add(obj_id)
+        try:
+            if value_type in (tuple, list):
+                items = []
+                for item in value:
+                    ok, frozen = _freeze_option(item, seen, _depth + 1)
+                    if not ok:
+                        return False, None
+                    items.append(frozen)
+                return True, (value_type, tuple(items))
+            if value_type in (set, frozenset):
+                items = []
+                for item in value:
+                    ok, frozen = _freeze_option(item, seen, _depth + 1)
+                    if not ok:
+                        return False, None
+                    items.append(frozen)
+                return True, (value_type, frozenset(items))
+            pairs = []
+            for key, item in value.items():
+                ok_k, fk = _freeze_option(key, seen, _depth + 1)
+                ok_v, fv = _freeze_option(item, seen, _depth + 1)
+                if not (ok_k and ok_v):
+                    return False, None
+                pairs.append((fk, fv))
+            return True, (dict, frozenset(pairs))
+        finally:
+            seen.remove(obj_id)
+    if not isinstance(value, (type, types.ModuleType)):
+        fp_hook = getattr(value, "configuration_fingerprint", None)
+        if callable(fp_hook):
+            seen = set() if _seen is None else _seen
+            obj_id = id(value)
+            if obj_id in seen:
                 return False, None
-            items.append(frozen)
-        return True, (type(value), tuple(items))
-    if isinstance(value, (set, frozenset)):
-        items = []
-        for item in value:
-            ok, frozen = _freeze_option(item)
-            if not ok:
-                return False, None
-            items.append(frozen)
-        return True, (type(value), frozenset(items))
-    if isinstance(value, dict):
-        pairs = []
-        for key, item in value.items():
-            ok_k, fk = _freeze_option(key)
-            ok_v, fv = _freeze_option(item)
-            if not (ok_k and ok_v):
-                return False, None
-            pairs.append((fk, fv))
-        return True, (dict, frozenset(pairs))
+            seen.add(obj_id)
+            try:
+                ok, frozen = _freeze_option(fp_hook(), seen, _depth + 1)
+                if ok:
+                    return True, (value_type, "__configuration_fingerprint__", frozen)
+            finally:
+                seen.remove(obj_id)
     return False, None
 
 
@@ -140,6 +169,69 @@ _C_DESCRIPTOR_TYPES = (
     types.MethodDescriptorType,
     types.ClassMethodDescriptorType,
 )
+
+
+def _snapshot_modular_part(modular_mod, value, seen, depth):
+    if depth > 6:
+        return _OpaqueValue()
+    value_type = type(value)
+    if value_type in (tuple, list):
+        return (
+            value_type,
+            tuple(
+                _snapshot_modular_part(modular_mod, item, seen, depth + 1)
+                for item in value
+            ),
+        )
+    if (
+        getattr(value_type, "__module__", None) == "simcoon.modular"
+        and getattr(modular_mod, value_type.__name__, None) is value_type
+        and not isinstance(value, enum.Enum)
+    ):
+        obj_id = id(value)
+        if obj_id in seen:
+            return ("cycle", obj_id)
+        seen.add(obj_id)
+        try:
+            obj_dict = getattr(value, "__dict__", None)
+            if not isinstance(obj_dict, dict):
+                return _OpaqueValue()
+            return (
+                value_type,
+                frozenset(
+                    (
+                        key,
+                        _snapshot_modular_part(modular_mod, item, seen, depth + 1),
+                    )
+                    for key, item in obj_dict.items()
+                ),
+            )
+        finally:
+            seen.remove(obj_id)
+    return _snapshot_attr(value, seen, depth)
+
+
+def _snapshot_modular_material(val, seen, depth):
+    if val is None:
+        return (type(None), None)
+    modular_mod = sys.modules.get("simcoon.modular")
+    modular_cls = getattr(modular_mod, "ModularMaterial", None)
+    if modular_cls is None or type(val) is not modular_cls:
+        return _snapshot_attr(val, seen, depth)
+    try:
+        props_snap = _snapshot_ndarray(
+            np.asarray(val.props, dtype=np.float64), seen, depth
+        )
+        return (
+            modular_cls,
+            str(val.umat_name),
+            int(val.nstatev),
+            props_snap,
+            _snapshot_modular_part(modular_mod, val._elasticity, seen, depth + 1),
+            _snapshot_modular_part(modular_mod, val._mechanisms, seen, depth + 1),
+        )
+    except Exception:
+        return _OpaqueValue()
 
 
 def _snapshot_simcoon_umat(simcoon_cls, law, val, seen, depth):
@@ -236,6 +328,10 @@ def _snapshot_object_state(obj, seen, depth):
                                 simcoon_cls, obj, val, seen, depth + 1
                             ),
                         )
+                    )
+                elif key == "modular_material" and is_simcoon_law:
+                    items.append(
+                        (key, _snapshot_modular_material(val, seen, depth + 1))
                     )
                 else:
                     items.append((key, _snapshot_attr(val, seen, depth + 1)))
