@@ -99,10 +99,36 @@ def test_folded_hex8_is_rejected():
     )
     assert np.isfinite(grad).all() and np.all(weights > 0)
 
+    # The same interior-fold mapping applied to Hex20 / Hex20r is also rejected.
+    xi20 = np.asarray(get_element("hex20")(27).xi_nd, dtype=float)
+    interior_fold20 = np.column_stack(
+        (
+            (1.0 - 2.0 * xi20[:, 2]) * xi20[:, 0] + 0.1 * xi20[:, 1],
+            (1.0 - 3.0 * xi20[:, 2]) * xi20[:, 1] - 0.1 * xi20[:, 0],
+            xi20[:, 2],
+        )
+    )
+    conn20 = [list(range(20))]
+    for kind, count in (("hex20", 27), ("hex20r", 14)):
+        with pytest.raises(ValueError, match="Jacobian"):
+            element_operators(kind, interior_fold20, conn20, count)
 
-def test_1d_elements_are_rejected_with_value_error():
-    with pytest.raises(ValueError, match="2D or 3D"):
+    valid_twist20 = np.column_stack(
+        (
+            (1.0 - 2.0 * xi20[:, 2]) * xi20[:, 0] + 0.25 * xi20[:, 1],
+            (1.0 - 3.0 * xi20[:, 2]) * xi20[:, 1] - 0.25 * xi20[:, 0],
+            xi20[:, 2],
+        )
+    )
+    grad20, weights20 = element_operators("hex20", valid_twist20, conn20, 27)
+    assert np.isfinite(grad20).all() and np.all(weights20 > 0)
+
+
+def test_unsupported_element_families_are_rejected_with_value_error():
+    with pytest.raises(ValueError, match="Unsupported element type"):
         element_operators("lin2", np.array([[0.0], [1.0]]), [[0, 1]], 2)
+    with pytest.raises(ValueError, match="Unsupported element type"):
+        element_operators("wed6", get_element("wed6")().xi_nd, [[0, 1, 2, 3, 4, 5]], 6)
 
 
 @pytest.mark.parametrize("kind", ["tri3", "tri3r"])

@@ -163,7 +163,7 @@ def _snapshot_attr(value, _seen=None, _depth=0):
         item = value.item()
         if isinstance(item, (bool, int, float, complex, str, bytes)):
             return (type(value), item)
-        return (type(value), _snapshot_attr(item, _seen, _depth + 1))
+        return (type(value), str(value.dtype), value.tobytes())
     if isinstance(value, np.ndarray):
         if value.dtype.hasobject:
             seen = set() if _seen is None else _seen
@@ -221,6 +221,16 @@ def _snapshot_attr(value, _seen=None, _depth=0):
             )
         finally:
             seen.remove(obj_id)
+    bound_self = getattr(value, "__self__", None)
+    bound_func = getattr(value, "__func__", None)
+    if bound_self is not None and bound_func is not None:
+        seen = set() if _seen is None else _seen
+        return (
+            type(value),
+            id(bound_self),
+            _snapshot_object_state(bound_self, seen, _depth + 1),
+            _snapshot_attr(bound_func, seen, _depth + 1),
+        )
     closure = getattr(value, "__closure__", None)
     if closure is not None:
         seen = set() if _seen is None else _seen
@@ -238,16 +248,6 @@ def _snapshot_attr(value, _seen=None, _depth=0):
             return (type(value), obj_id, tuple(cells))
         finally:
             seen.remove(obj_id)
-    bound_self = getattr(value, "__self__", None)
-    bound_func = getattr(value, "__func__", None)
-    if bound_self is not None and bound_func is not None:
-        seen = set() if _seen is None else _seen
-        return (
-            type(value),
-            id(bound_self),
-            id(bound_func),
-            _snapshot_object_state(bound_self, seen, _depth + 1),
-        )
     seen = set() if _seen is None else _seen
     return _snapshot_object_state(value, seen, _depth + 1)
 
@@ -1928,24 +1928,34 @@ class NonLinear(Problem):
             if np.isscalar(self._U)
             else np.asarray(self._U, dtype=float)
         )
-        self._dU = total_f - u_prev
-        if self._MFext is None:
-            # On free DOFs the Dirichlet projection is the identity.
-            slave = self._dof_slave
-            actual = self._dU[slave]
-            projected = self._Xbc[slave]
-            scale = np.maximum.reduce(
-                (np.abs(u_prev[slave]), np.abs(total_f[slave]), np.abs(projected))
+        with np.errstate(over="ignore", invalid="ignore"):
+            self._dU = total_f - u_prev
+        if not np.isfinite(self._dU).all():
+            raise ValueError("External displacement increment overflowed")
+        with np.errstate(over="ignore", invalid="ignore"):
+            if self._MFext is None:
+                # On free DOFs the Dirichlet projection is the identity.
+                slave = self._dof_slave
+                actual = self._dU[slave]
+                projected = self._Xbc[slave]
+                scale = np.maximum.reduce(
+                    (np.abs(u_prev[slave]), np.abs(total_f[slave]), np.abs(projected))
+                )
+            else:
+                actual = self._dU
+                free_actual = actual[self._dof_free]
+                projected = self._MatCB @ free_actual + self._Xbc
+                row_scale = abs(self._MatCB) @ np.abs(free_actual) + np.abs(self._Xbc)
+                scale = np.maximum.reduce(
+                    (np.abs(u_prev), np.abs(total_f), np.abs(projected), row_scale)
+                )
+            ok = (
+                np.isfinite(actual).all()
+                and np.isfinite(projected).all()
+                and np.isfinite(scale).all()
+                and np.all(np.abs(actual - projected) <= 1e-12 * scale)
             )
-        else:
-            actual = self._dU
-            free_actual = actual[self._dof_free]
-            projected = self._MatCB @ free_actual + self._Xbc
-            row_scale = abs(self._MatCB) @ np.abs(free_actual) + np.abs(self._Xbc)
-            scale = np.maximum.reduce(
-                (np.abs(u_prev), np.abs(total_f), np.abs(projected), row_scale)
-            )
-        if not np.all(np.abs(actual - projected) <= 1e-12 * scale):
+        if not ok:
             raise ValueError("External displacement violates constraints")
         try:
             self.update("vector")
@@ -2196,6 +2206,12 @@ class NonLinear(Problem):
         if increment_solver is not None:
             self.check_increment_solver()
             if resident is not None:
+                if type(
+                    resident
+                ).commit is not IncrementAssembly.commit or "commit" in vars(resident):
+                    raise TypeError(
+                        "IncrementAssembly subclasses must override accept(), not commit()"
+                    )
                 if increment_solver is not resident:
                     if getattr(increment_solver, "commit", None) not in (
                         None,

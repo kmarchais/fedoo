@@ -1052,15 +1052,7 @@ def test_tiny_prescribed_displacement_cannot_be_bypassed_by_zeros():
     np.testing.assert_allclose(pb.get_dof_solution(), exact, rtol=1e-14, atol=0.0)
 
 
-def test_resident_wrapper_safety_tl_normalization_bound_methods_and_host_only(
-    monkeypatch,
-):
-    import functools
-
-    ref = plate()
-    solution = solve(ref)
-    force = ref.get_ext_forces().copy()
-
+def _tracked_resident_class(solution, force):
     class TrackedResident(IncrementAssembly):
         def __init__(self, pb, *, reject_reuse=False):
             super().__init__(pb)
@@ -1092,7 +1084,15 @@ def test_resident_wrapper_safety_tl_normalization_bound_methods_and_host_only(
             if self.reject_reuse:
                 raise RuntimeError("reuse forbidden")
 
-    # 1) Wrappers defining separate commit/rollback hooks are rejected upfront.
+    return TrackedResident
+
+
+def test_resident_wrapper_custom_hooks_and_tampered_displacement_rejected():
+    ref = plate()
+    solution = solve(ref)
+    force = ref.get_ext_forces().copy()
+    TrackedResident = _tracked_resident_class(solution, force)
+
     pb_w = plate()
     res_w = TrackedResident(pb_w)
     pb_w.change_assembly(res_w, update=False)
@@ -1114,7 +1114,6 @@ def test_resident_wrapper_safety_tl_normalization_bound_methods_and_host_only(
         )
     assert res_w.commits == 0 and res_w.rollbacks == 0
 
-    # 2) Wrapper tampering with returned free DOFs after resident trial is rejected.
     pb_t = plate()
     res_t = TrackedResident(pb_t)
     pb_t.change_assembly(res_t, update=False)
@@ -1135,7 +1134,39 @@ def test_resident_wrapper_safety_tl_normalization_bound_methods_and_host_only(
         )
     assert res_t.commits == 0 and not res_t.pending
 
-    # 3) Named factory returning functools.partial(resident) still runs resident.validate_reuse.
+
+def test_resident_commit_override_is_rejected():
+    with pytest.raises(TypeError, match="override accept"):
+
+        class BadCommitResident(IncrementAssembly):
+            def commit(self, pb):
+                super().commit(pb)
+                raise RuntimeError("late failure")
+
+    ref = plate()
+    solution = solve(ref)
+    force = ref.get_ext_forces().copy()
+    TrackedResident = _tracked_resident_class(solution, force)
+    pb = plate()
+    res = TrackedResident(pb)
+    pb.change_assembly(res, update=False)
+    res.commit = lambda p: None
+    with pytest.raises(TypeError, match="override accept"):
+        pb.nlsolve(
+            dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res
+        )
+
+
+def test_named_partial_factory_runs_validate_reuse_and_blocks_post_reset_reattach(
+    monkeypatch,
+):
+    import functools
+
+    ref = plate()
+    solution = solve(ref)
+    force = ref.get_ext_forces().copy()
+    TrackedResident = _tracked_resident_class(solution, force)
+
     created_res = []
 
     def partial_factory(problem):
@@ -1168,7 +1199,6 @@ def test_resident_wrapper_safety_tl_normalization_bound_methods_and_host_only(
         )
     assert created_res[0].reuse_calls == 1
 
-    # 4) Reattaching a previously solved resident after reset() is rejected.
     pb_r = plate()
     res_r = TrackedResident(pb_r)
     pb_r.change_assembly(res_r, update=False)
@@ -1187,7 +1217,8 @@ def test_resident_wrapper_safety_tl_normalization_bound_methods_and_host_only(
             increment_solver=res_r,
         )
 
-    # 5) Total-Lagrangian (nlgeom="TL") Simcoon models do not falsely fail initialization.
+
+def test_total_lagrangian_simcoon_models_initialize_cleanly():
     for dim, elm in (("2Dplane", "tri3"), ("3D", "hex8")):
         fd.ModelingSpace(dim)
         mesh_tl = (
@@ -1246,21 +1277,31 @@ def test_resident_wrapper_safety_tl_normalization_bound_methods_and_host_only(
             )
             np.testing.assert_allclose(pb_tl.get_dof_solution(), sol_tl, atol=1e-12)
 
-    # 6) Mutable bound-method hardening object changes are caught in fingerprint.
-    class MutableHardening:
-        def __init__(self, modulus):
-            self.modulus = modulus
 
-        def value(self, p):
-            return self.modulus * np.asarray(p)
+def test_mutable_bound_method_and_closure_hardening_detected():
+    ref = plate()
+    solution = solve(ref)
+    force = ref.get_ext_forces().copy()
+    TrackedResident = _tracked_resident_class(solution, force)
 
-        def deriv(self, p):
-            return np.full_like(np.asarray(p, dtype=float), self.modulus)
+    # Bound method capturing BOTH an outer closure variable AND mutable self.modulus.
+    def make_hardening_class(scale):
+        class ClosureBoundHardening:
+            def __init__(self, modulus):
+                self.modulus = modulus
+
+            def value(self, p):
+                return scale * self.modulus * np.asarray(p)
+
+            def deriv(self, p):
+                return np.full_like(np.asarray(p, dtype=float), scale * self.modulus)
+
+        return ClosureBoundHardening
 
     fd.ModelingSpace("2Dplane")
     mesh_bm = fd.mesh.rectangle_mesh(3, 3, elm_type="tri3")
     ep_bm = fd.constitutivelaw.ElastoPlasticity(1e3, 0.3, 10.0)
-    hard = MutableHardening(100.0)
+    hard = make_hardening_class(1.0)(100.0)
     ep_bm.set_hardening_function(
         "user", hardening_function=hard.value, hardening_function_derivative=hard.deriv
     )
@@ -1278,12 +1319,47 @@ def test_resident_wrapper_safety_tl_normalization_bound_methods_and_host_only(
             dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res_bm
         )
 
-    # 7) Host-only solves do not run fingerprinting and tolerate structured NumPy scalars.
+
+def test_overflowing_displacement_increment_is_rejected():
+    class HugeSwingResident(IncrementAssembly):
+        def __init__(self, pb):
+            super().__init__(pb)
+            self.step = 0
+
+        def solve_trial(self, pb, limit, tolerance):
+            _, _, predictor = displacement_data(pb)
+            disp = predictor.copy()
+            sign = 1.0 if self.step == 0 else -1.0
+            disp[pb._dof_free] = sign * 1e308
+            self.step += 1
+            return disp, 1
+
+        def internal_force(self):
+            f = np.zeros(self.problem.n_dof)
+            f[self.problem._dof_slave] = 1.0
+            return f
+
+        def accept(self, pb):
+            return {}
+
+    pb = plate()
+    res = HugeSwingResident(pb)
+    pb.change_assembly(res, update=False)
+    with pytest.raises(ValueError, match="overflowed"):
+        pb.nlsolve(
+            dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res
+        )
+
+
+def test_host_only_solve_and_fingerprint_handle_structured_and_longdouble_scalars():
     pb_host = plate()
-    struct_dt = np.dtype([("tag", "i4"), ("vec", "f8", 2)])
-    pb_host.assembly.weakform.constitutivelaw.meta = np.array(
-        (1, [2.0, 3.0]), dtype=struct_dt
-    )[()]
-    # Both host-only solve AND explicit fingerprinting must handle structured np.void cleanly.
+    struct_dt = np.dtype([("tag", "i4"), ("vec", "f8", 2), ("ld", np.longdouble)])
+    law = pb_host.assembly.weakform.constitutivelaw
+    law.E = np.longdouble(1e3)
+    law.extra_c = np.clongdouble(1.0 + 2.0j)
+    law.meta = np.array((1, [2.0, 3.0], np.longdouble(4.5)), dtype=struct_dt)[()]
     pb_host.nlsolve(dt=0.5, tmax=1.0, update_dt=False, print_info=0)
-    assert isinstance(pb_host._model_fingerprint(), tuple)
+    fp1 = pb_host._model_fingerprint()
+    law.E = np.longdouble(2e3)
+    fp2 = pb_host._model_fingerprint()
+    assert isinstance(fp1, tuple) and fp1 != fp2

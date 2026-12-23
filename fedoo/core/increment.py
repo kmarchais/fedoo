@@ -203,6 +203,13 @@ class IncrementAssembly(AssemblyBase):
     Lazy fields must read committed data even during a rejected trial.
     """
 
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        if cls.commit is not IncrementAssembly.commit:
+            raise TypeError(
+                "IncrementAssembly subclasses must override accept(), not commit()"
+            )
+
     def __init__(self, problem):
         self.problem = problem
         self.source = (
