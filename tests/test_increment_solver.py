@@ -1,6 +1,7 @@
 """An external displacement must satisfy the same constraints and equilibrium."""
 
 import fedoo as fd
+from fedoo.core.increment import FieldLoader, IncrementAssembly, displacement_data
 import numpy as np
 import pytest
 
@@ -160,6 +161,85 @@ def test_commit_error_restores_the_last_accepted_increment():
     )
 
 
+def test_external_assembly_cannot_commit_missing_forces():
+    pb = plate()
+    solver = IncrementAssembly(pb)
+    solver.pending = True
+    solver.global_vector = None
+    with pytest.raises(RuntimeError, match="No checked trial"):
+        solver.commit(pb)
+    np.testing.assert_array_equal(solver.committed, np.zeros(pb.n_dof))
+
+
+def test_external_assembly_acceptance_and_reset():
+    reference = plate()
+    solution = solve(reference)
+    force = reference.get_ext_forces().copy()
+    loads = []
+
+    class Replay(IncrementAssembly):
+        def solve_trial(self, pb, limit, tolerance):
+            fixed, load, predictor = displacement_data(pb)
+            np.testing.assert_allclose(load, 0)
+            np.testing.assert_allclose(predictor[fixed], pb.t_fact * solution[fixed])
+            self.force = pb.t_fact * force
+            return pb.t_fact * solution, 1
+
+        def internal_force(self):
+            return self.force
+
+        def accept(self, pb):
+            factor = pb.t_fact
+
+            def history():
+                loads.append(factor)
+                return np.array([factor])
+
+            return {"History": FieldLoader(history)}
+
+    pb = plate()
+    source = pb.assembly
+    solver = Replay(pb)
+    pb.change_assembly(solver, update=False)
+    with pytest.raises(RuntimeError):
+        solver.commit(pb)
+    np.testing.assert_allclose(solve(pb, solver), solution)
+    assert not loads
+    assert source.sv["History"] is source.sv["History"]
+    assert loads == [1.0]
+    np.testing.assert_allclose(pb.get_ext_forces(), force)
+    with pytest.raises(RuntimeError):
+        solver.commit(pb)
+    pb.reset()
+    assert pb.assembly is source and not source.sv
+
+
+@pytest.mark.parametrize("bad", ["shape", "nan", "unbalanced"])
+def test_external_assembly_discards_failed_forces(bad):
+    solution = solve(plate())
+    pb = plate()
+
+    class BadForce(IncrementAssembly):
+        def solve_trial(self, pb, limit, tolerance):
+            return pb.t_fact * solution, 1
+
+        def internal_force(self):
+            if bad == "shape":
+                return np.zeros((pb.n_dof, 1))
+            return np.full(pb.n_dof, np.nan if bad == "nan" else 1.0)
+
+        def accept(self, pb):
+            pytest.fail("A failed trial cannot publish material history")
+
+    solver = BadForce(pb)
+    pb.change_assembly(solver, update=False)
+    with pytest.raises((ValueError, RuntimeError)):
+        solve(pb, solver)
+    assert not solver.pending
+    assert pb.time == 0
+    np.testing.assert_array_equal(solver.global_vector, np.zeros(pb.n_dof))
+
+
 def test_named_factory_runs_once_per_problem(monkeypatch):
     expected = solve(plate())
     trials = []
@@ -201,6 +281,46 @@ def test_bad_factory_or_options_fail_before_trial(monkeypatch):
     with pytest.raises(TypeError, match="named"):
         solve(pb, Trial(None), increment_solver_options={"device": "cpu"})
     assert not pb._initialized
+
+
+def test_stress_model_reports_effective_kinematics_and_validates_frames(monkeypatch):
+    from fedoo.core.increment import UnsupportedModelError, stress_equilibrium
+
+    pb = plate()
+    wf = pb.assembly.weakform
+    law = wf.constitutivelaw
+    monkeypatch.setattr(pb, "nlgeom", "TL", raising=False)
+    monkeypatch.setattr(wf, "nlgeom", None)
+    assert stress_equilibrium(pb) == (law, "TL")
+    wf.nlgeom = False
+    assert stress_equilibrium(pb) == (law, False)
+    monkeypatch.setattr(law, "get_local_frame", lambda _: np.eye(3), raising=False)
+    with pytest.raises(UnsupportedModelError, match="Rotated"):
+        stress_equilibrium(pb)
+    assert stress_equilibrium(pb, global_frame=False) == (law, False)
+
+
+def test_quadrature_is_explicit_and_reference_follows_load_steps():
+    from fedoo.core.increment import (
+        UnsupportedModelError,
+        force_reference,
+        require_quadrature,
+    )
+
+    pb = plate()
+    require_quadrature(pb.assembly, 1)
+    with pytest.raises(UnsupportedModelError, match="3 Gauss points"):
+        require_quadrature(pb.assembly)
+    pb.assembly.n_elm_gp = 3
+    require_quadrature(pb.assembly)
+    with pytest.raises(UnsupportedModelError, match="Gauss point"):
+        require_quadrature(pb.assembly, 1)
+    reference = force_reference(pb)
+    pb.nr_parameters["err0"] = 0.125
+    assert reference(4.0) == 0.125
+    pb.nr_parameters["err0"] = None
+    assert reference(0.0) == 1.0
+    assert reference(0.25) == 0.25
 
 
 @pytest.mark.parametrize("stage", ["solver", "update"])

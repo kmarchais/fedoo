@@ -1,0 +1,237 @@
+"""Adapt external displacement solvers to Fedoo's checked static increments."""
+
+from collections import UserDict
+from collections.abc import Callable
+from dataclasses import dataclass
+
+import numpy as np
+
+from .base import AssemblyBase
+
+
+@dataclass(frozen=True)
+class FieldLoader:
+    """Load a committed output on first access. Use cache=False for borrowed views."""
+
+    load: Callable
+    cache: bool = True
+
+
+class _Fields(UserDict):
+    def __getitem__(self, key):
+        field = self.data[key]
+        if not isinstance(field, FieldLoader):
+            return field
+        value = field.load()
+        if field.cache:
+            self.data[key] = value
+        return value
+
+    def copy(self):
+        return type(self)(dict(self))
+
+
+class UnsupportedModelError(ValueError):
+    """The solver can decline this model before creating any trial state."""
+
+
+def has_mpc(problem):
+    """Include multipoint constraints defined before application of the loads."""
+    return any(
+        getattr(bc, "bc_type", None) == "MPC" or type(bc).__name__ == "MPC"
+        for bc in problem.bc.list_all()
+    )
+
+
+def stress_equilibrium(problem, *, global_frame=True):
+    """Return a single stress law and its effective geometric formulation.
+
+    External displacement solvers using global gradients need an unmodified
+    stress weak form. The provider still selects its own elements and laws.
+    """
+    from fedoo.weakform import StressEquilibrium
+
+    assembly = problem.assembly
+    if (
+        hasattr(assembly, "list_assembly")
+        or type(assembly.weakform) is not StressEquilibrium
+        or assembly.mesh_change
+        or assembly.mat_lumping
+        or assembly.weakform.incompressibility is not None
+    ):
+        raise UnsupportedModelError(
+            "Requires a single standard StressEquilibrium assembly"
+        )
+    law = assembly.weakform.constitutivelaw
+    if (
+        global_frame
+        and hasattr(law, "get_local_frame")
+        and law.get_local_frame(assembly) is not None
+    ):
+        raise UnsupportedModelError(
+            "Rotated material frames require local-frame support"
+        )
+    geometry = getattr(assembly.weakform, "nlgeom", None)
+    if geometry is None:
+        geometry = getattr(problem, "nlgeom", None)
+    return law, geometry if geometry is not None else getattr(
+        assembly, "_nlgeom", False
+    )
+
+
+def require_quadrature(assembly, count=None):
+    """Require a specific point count or the element default when omitted."""
+    from fedoo.lib_elements import get_default_n_gp
+
+    element = assembly.mesh.elm_type
+    if count is None:
+        count = get_default_n_gp(element)
+    if assembly.n_elm_gp != count:
+        raise UnsupportedModelError(
+            f"Requires {count} Gauss points per {element} element, got {assembly.n_elm_gp}"
+        )
+
+
+def force_reference(problem):
+    """Follow the current force reference, including resets between load cases."""
+
+    def reference(norm):
+        value = problem.nr_parameters["err0"]
+        return float(value) if value is not None else (norm or 1.0)
+
+    return reference
+
+
+def check_displacement_problem(problem):
+    """Check assumptions shared by solvers starting from an undeformed body."""
+    try:
+        problem.check_increment_solver()
+    except ValueError as exc:
+        raise UnsupportedModelError(str(exc)) from exc
+    assembly = problem.assembly
+    if hasattr(assembly, "list_assembly"):
+        raise UnsupportedModelError("Requires a single displacement assembly")
+    if problem.nr_parameters["norm_type"] != 2:
+        raise UnsupportedModelError("The external force check needs the Euclidean norm")
+    if (
+        problem._initialized
+        or np.any(problem.get_dof_solution())
+        or getattr(assembly, "_initial_statev_components", None)
+        or assembly.sv
+    ):
+        raise UnsupportedModelError("Requires a fresh problem with zero initial state")
+    if problem.n_dof != assembly.space.ndim * assembly.mesh.n_nodes or has_mpc(problem):
+        raise UnsupportedModelError(
+            "Requires displacement DOFs without multipoint constraints"
+        )
+
+
+def displacement_data(problem, *, skip_unchanged=False):
+    """Return fixed DOFs, applied forces and the total displacement predictor.
+
+    Called after boundary conditions have been applied. The first two arrays
+    are borrowed. A solver retaining its own displacement may request None
+    instead of a copy when the prescribed increment is zero.
+    """
+    if problem._MFext is not None:
+        raise ValueError("Displacement data does not support MPCs")
+    fixed = problem._dof_slave
+    load = np.asarray(problem.get_B(), dtype=float)
+    if load.ndim == 0:
+        load = np.full(problem.n_dof, load)
+    if skip_unchanged and (not len(fixed) or not np.any(problem._Xbc[fixed])):
+        return fixed, load, None
+    target = np.empty(problem.n_dof)
+    target[:] = problem.get_dof_solution()
+    if len(fixed):
+        target[fixed] += problem._Xbc[fixed]
+    return fixed, load, target
+
+
+class IncrementAssembly(AssemblyBase):
+    """Provide trial forces and committed fields to a static displacement problem.
+
+    Subclasses implement solve_trial, internal_force and accept. The solver owns
+    trial storage. Fedoo checks the displacement and residual before calling
+    accept. Return a mapping of arrays or FieldLoader objects from accept.
+    Lazy fields must read committed data even during a rejected trial.
+    """
+
+    def __init__(self, problem):
+        self.problem = problem
+        self.source = problem.assembly
+        super().__init__(space=self.source.space)
+        self.mesh = self.source.mesh
+        self.committed = self.global_vector = np.zeros(problem.n_dof)
+        self.pending = False
+
+    def __getattr__(self, name):
+        return getattr(self.source, name)
+
+    def initialize(self, pb):
+        a = self.source
+        a.weakform.initialize(a, pb)
+        a.sv.pop("DispGradient", None)
+        for label, component in getattr(
+            a.weakform.constitutivelaw, "statev_label", {}
+        ).items():
+            a.sv_component[label] = ("Statev", component)
+        a.sv = _Fields(a.sv)
+        a.sv_start = a.sv.copy()
+
+    def assemble_global_mat(self, compute="all"):
+        raise RuntimeError("The external solver has no assembled host stiffness")
+
+    def __call__(self, pb, limit, tolerance):
+        if pb is not self.problem or pb.assembly is not self:
+            raise ValueError("Wrong problem or inactive assembly")
+        self.to_start(pb)
+        displacement, count = self.solve_trial(pb, limit, tolerance)
+        self.pending = displacement is not None
+        return displacement, count
+
+    def solve_trial(self, pb, limit, tolerance):
+        """Return total displacement (None on nonconvergence) and iteration count."""
+        raise NotImplementedError
+
+    def internal_force(self):
+        """Return the trial internal force in Fedoo DOF order."""
+        raise NotImplementedError
+
+    def update(self, pb, compute="all"):
+        if not self.pending or compute != "vector":
+            raise RuntimeError("The external solver supports vector updates only")
+        forces = np.asarray(self.internal_force())
+        if (
+            forces.shape != self.committed.shape
+            or forces.dtype.kind not in "fi"
+            or not np.isfinite(forces).all()
+        ):
+            raise ValueError("Invalid trial internal forces")
+        self.global_vector = -forces
+
+    def accept(self, pb):
+        """Commit the provider's trial and return its output fields."""
+        raise NotImplementedError
+
+    def commit(self, pb):
+        forces = self.global_vector
+        if not self.pending or forces is None or forces is self.committed:
+            raise RuntimeError("No checked trial to commit")
+        fields = self.accept(pb)
+        self.source.sv.update(fields)
+        self.source.sv_start.update(fields)
+        self.committed = forces
+        self.pending = False
+
+    def to_start(self, pb):
+        self.global_vector = self.committed
+        self.pending = False
+
+    def rollback(self, pb):
+        """Override to release trial buffers, then call the base method."""
+        self.to_start(pb)
+
+    def reset(self):
+        self.source.reset()
+        self.problem.change_assembly(self.source, update=False)

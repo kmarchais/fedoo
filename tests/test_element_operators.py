@@ -1,0 +1,58 @@
+"""Dense element tables must use the same Gauss ordering as sparse assembly."""
+
+import numpy as np
+import pytest
+
+import fedoo as fd
+from fedoo.lib_elements import get_element
+from fedoo.lib_elements.operators import element_operators, reference_rule
+
+
+@pytest.mark.parametrize("kind", ["tri3", "quad4", "hex8", "hex20", "tet4", "tet10"])
+def test_physical_operators(kind):
+    rule = get_element(kind)()
+    reference = np.asarray(rule.xi_nd)
+    width, dim = reference.shape
+    count = 1 if kind == "tri3" else rule.n_elm_gp
+    nodes = np.vstack([reference, 2 * reference + 5])
+    elements = np.arange(2 * width).reshape(2, width)
+    grad, weight = element_operators(kind, nodes, elements, count)
+    d, w = reference_rule(kind, count)
+    np.testing.assert_allclose(grad[:, 0], d, atol=1e-14)
+    np.testing.assert_allclose(grad[:, 1], d / 2, atol=1e-14)
+    np.testing.assert_allclose(weight, np.column_stack((w, w * 2**dim)), atol=1e-14)
+
+    # A non-affine field on two different cells detects either index transposition.
+    fd.ModelingSpace("2Dplane" if dim == 2 else "3D")
+    mesh = fd.Mesh(nodes, elements, kind)
+    material = fd.constitutivelaw.ElasticIsotrop(1000, 0.3)
+    assembly = fd.Assembly.create(
+        fd.weakform.StressEquilibrium(material), mesh, n_elm_gp=count
+    )
+    u = np.random.default_rng(42).normal(size=(dim, len(nodes)))
+    cpu = np.asarray(assembly.get_grad_disp(u.ravel(), "GaussPoint"))
+    dense = np.einsum("qedn,ien->idqe", grad, u[:, elements])
+    np.testing.assert_allclose(dense.reshape(dim, dim, -1), cpu[:dim, :dim], atol=1e-13)
+
+
+def test_orientation_and_bad_connectivity():
+    tri = np.array([[0, 0], [1, 0], [0, 1]])
+    cells = np.array([[0, 1, 2], [0, 2, 1]])
+    grad, weights = element_operators("tri3", tri, cells, 1)
+    np.testing.assert_allclose(grad[0] @ tri[cells], [np.eye(2), np.eye(2)])
+    np.testing.assert_allclose(weights, [[0.5, 0.5]])
+    for invalid in ([[0, 0, 1]], [[0, 1, -1]], [[0, 1, 3]], [[0, 1]]):
+        with pytest.raises(ValueError):
+            element_operators("tri3", tri, invalid, 1)
+    with pytest.raises(ValueError, match="Jacobian"):
+        element_operators("tet4", get_element("tet4")().xi_nd, [[1, 0, 2, 3]])
+
+
+@pytest.mark.parametrize("kind", ["tri3", "tri3r"])
+def test_constant_triangle_gradients_match_full_quadrature(kind):
+    nodes = np.array([[0.3, -1.5], [2, 1], [1, 4], [3, 5]])
+    cells = np.array([[0, 1, 2], [1, 2, 3]])
+    grad, weight = element_operators(kind, nodes, cells, 1)
+    full, weights = element_operators("tri3", nodes, cells, 3)
+    np.testing.assert_allclose(np.broadcast_to(grad, full.shape), full, atol=1e-14)
+    np.testing.assert_allclose(weight[0], weights.sum(axis=0), atol=1e-14)
