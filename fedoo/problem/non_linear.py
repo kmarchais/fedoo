@@ -1,4 +1,6 @@
 from __future__ import annotations
+import collections
+import enum
 import functools
 import hashlib
 import sys
@@ -131,6 +133,69 @@ def _is_builtin_power_hardening(func):
     return func.__code__ in _POWER_HARDENING_CODES
 
 
+_C_DESCRIPTOR_TYPES = (
+    types.GetSetDescriptorType,
+    types.MemberDescriptorType,
+    types.WrapperDescriptorType,
+    types.MethodDescriptorType,
+    types.ClassMethodDescriptorType,
+)
+
+
+def _snapshot_simcoon_umat(simcoon_cls, law, val, seen, depth):
+    if val is None:
+        return (type(None), None)
+    try:
+        if simcoon_cls.uses_standard_umat.fget(law):
+            info = simcoon_cls.umat_backend_info.fget(law)
+            if info is not None:
+                return (
+                    "simcoon_umat",
+                    id(val),
+                    info.name,
+                    info.standard_umats,
+                    info.devices,
+                )
+            return ("simcoon.umat", id(val))
+    except (TypeError, ValueError):
+        return _OpaqueValue()
+    return _snapshot_attr(val, seen, depth)
+
+
+def _snapshot_class_attr(cls, val, seen, depth):
+    if isinstance(val, _C_DESCRIPTOR_TYPES):
+        return None
+    is_fedoo_cls = getattr(cls, "__module__", "").startswith("fedoo.")
+    if isinstance(val, types.FunctionType):
+        if is_fedoo_cls and getattr(val, "__module__", "").startswith("fedoo."):
+            return ("fedoo_method", id(val))
+        return _snapshot_attr(val, seen, depth)
+    if isinstance(val, (staticmethod, classmethod)):
+        fn = val.__func__
+        if is_fedoo_cls and getattr(fn, "__module__", "").startswith("fedoo."):
+            return (type(val), id(fn))
+        return _snapshot_attr(fn, seen, depth)
+    if isinstance(val, property):
+        accessors = (val.fget, val.fset, val.fdel)
+        if is_fedoo_cls and all(
+            f is None or getattr(f, "__module__", "").startswith("fedoo.")
+            for f in accessors
+        ):
+            return (property, id(val.fget), id(val.fset), id(val.fdel))
+        return _snapshot_attr(accessors, seen, depth)
+    if hasattr(val, "__get__"):
+        fp_hook = getattr(val, "configuration_fingerprint", None)
+        if callable(fp_hook):
+            return (
+                type(val),
+                id(val),
+                "__configuration_fingerprint__",
+                _snapshot_attr(fp_hook(), seen, depth + 1),
+            )
+        return _OpaqueValue()
+    return _snapshot_attr(val, seen, depth)
+
+
 def _snapshot_object_state(obj, seen, depth):
     if depth > 6 or isinstance(obj, (type, types.ModuleType)):
         return _OpaqueValue()
@@ -153,12 +218,26 @@ def _snapshot_object_state(obj, seen, depth):
                 "__configuration_fingerprint__",
                 _snapshot_attr(fp_hook(), seen, depth + 1),
             )
+        simcoon_mod = sys.modules.get("fedoo.constitutivelaw.simcoon_umat")
+        simcoon_cls = getattr(simcoon_mod, "Simcoon", None)
+        is_simcoon_law = simcoon_cls is not None and isinstance(obj, simcoon_cls)
         skip = _LAW_RUNTIME_ATTRS if isinstance(obj, ConstitutiveLaw) else ()
         items = []
         obj_dict = getattr(obj, "__dict__", None)
         if isinstance(obj_dict, dict):
             for key, val in obj_dict.items():
-                if key not in skip:
+                if key in skip:
+                    continue
+                if key == "umat" and is_simcoon_law:
+                    items.append(
+                        (
+                            key,
+                            _snapshot_simcoon_umat(
+                                simcoon_cls, obj, val, seen, depth + 1
+                            ),
+                        )
+                    )
+                else:
                     items.append((key, _snapshot_attr(val, seen, depth + 1)))
         slot_names = set()
         class_items = []
@@ -166,6 +245,10 @@ def _snapshot_object_state(obj, seen, depth):
         for cls in type(obj).__mro__:
             if cls is object or cls is ConstitutiveLaw:
                 continue
+            if not getattr(cls, "__module__", "").startswith("fedoo.") and (
+                "__getattr__" in cls.__dict__ or "__getattribute__" in cls.__dict__
+            ):
+                return _OpaqueValue()
             slots = getattr(cls, "__slots__", ())
             if isinstance(slots, str):
                 slots = (slots,)
@@ -181,22 +264,26 @@ def _snapshot_object_state(obj, seen, depth):
                 if attr not in skip:
                     slot_names.add(attr)
             for key, val in cls.__dict__.items():
-                if (
-                    key in seen_class_attrs
-                    or key in skip
-                    or key.startswith("__")
-                    or callable(val)
-                    or hasattr(val, "__get__")
-                ):
+                if key in seen_class_attrs or key in skip or key.startswith("__"):
                     continue
                 seen_class_attrs.add(key)
-                class_items.append((key, _snapshot_attr(val, seen, depth + 1)))
+                snap = _snapshot_class_attr(cls, val, seen, depth + 1)
+                if snap is not None:
+                    class_items.append((key, snap))
         for slot in slot_names:
             try:
                 val = getattr(obj, slot)
             except AttributeError:
                 continue
-            items.append((slot, _snapshot_attr(val, seen, depth + 1)))
+            if slot == "umat" and is_simcoon_law:
+                items.append(
+                    (
+                        slot,
+                        _snapshot_simcoon_umat(simcoon_cls, obj, val, seen, depth + 1),
+                    )
+                )
+            else:
+                items.append((slot, _snapshot_attr(val, seen, depth + 1)))
         if obj_dict is None and not slot_names:
             return _OpaqueValue()
         return (
@@ -209,83 +296,37 @@ def _snapshot_object_state(obj, seen, depth):
         seen.remove(obj_id)
 
 
-def _snapshot_attr(value, _seen=None, _depth=0):
-    """Return an equality-safe immutable summary of a model attribute."""
-    if _depth > 6:
-        return _OpaqueValue()
-    if value is None or isinstance(value, (bool, int, float, complex, str, bytes)):
-        return (type(value), value)
-    if isinstance(value, (slice, range)):
-        return (type(value), value.start, value.stop, value.step)
-    if isinstance(value, (type, types.ModuleType)):
-        return _OpaqueValue()
-    if isinstance(value, np.void):
-        seen = set() if _seen is None else _seen
-        if value.dtype.names:
-            return (
-                np.void,
-                str(value.dtype),
-                tuple(
-                    (name, _snapshot_attr(value[name], seen, _depth + 1))
-                    for name in value.dtype.names
-                ),
-            )
-        return (np.void, str(value.dtype), bytes(value))
-    if isinstance(value, np.generic):
-        item = value.item()
-        if isinstance(item, (bool, int, float, complex, str, bytes)):
-            return (type(value), item)
-        return (type(value), str(value.dtype), value.tobytes())
-    if isinstance(value, np.ndarray):
-        if value.dtype.hasobject:
-            seen = set() if _seen is None else _seen
-            obj_id = id(value)
-            if obj_id in seen:
-                return ("cycle", obj_id)
-            seen.add(obj_id)
-            try:
-                return (
-                    np.ndarray,
-                    value.shape,
-                    str(value.dtype),
-                    tuple(
-                        _snapshot_attr(item, seen, _depth + 1) for item in value.flat
-                    ),
-                )
-            finally:
-                seen.remove(obj_id)
-        buf = memoryview(np.ascontiguousarray(value).ravel()).cast("B")
-        digest = hashlib.blake2b(buf, digest_size=16).digest()
-        return (np.ndarray, value.shape, str(value.dtype), digest)
-    if isinstance(value, (tuple, list, dict, set, frozenset)):
-        seen = set() if _seen is None else _seen
+def _snapshot_ndarray(value, seen, depth):
+    if value.dtype.hasobject:
         obj_id = id(value)
         if obj_id in seen:
             return ("cycle", obj_id)
         seen.add(obj_id)
         try:
-            if isinstance(value, (tuple, list)):
-                return (
-                    type(value),
-                    tuple(_snapshot_attr(item, seen, _depth + 1) for item in value),
-                )
-            if isinstance(value, dict):
-                return (
-                    dict,
-                    frozenset(
-                        (
-                            _snapshot_attr(k, seen, _depth + 1),
-                            _snapshot_attr(v, seen, _depth + 1),
-                        )
-                        for k, v in value.items()
-                    ),
-                )
             return (
-                type(value),
-                frozenset(_snapshot_attr(item, seen, _depth + 1) for item in value),
+                np.ndarray,
+                value.shape,
+                str(value.dtype),
+                tuple(_snapshot_attr(item, seen, depth + 1) for item in value.flat),
             )
         finally:
             seen.remove(obj_id)
+    buf = memoryview(np.ascontiguousarray(value).ravel()).cast("B")
+    digest = hashlib.blake2b(buf, digest_size=16).digest()
+    return (np.ndarray, value.shape, str(value.dtype), digest)
+
+
+def _snapshot_attr(value, _seen=None, _depth=0):
+    """Return an equality-safe immutable summary of a model attribute."""
+    if _depth > 6:
+        return _OpaqueValue()
+    value_type = type(value)
+    if value is None or value_type in (bool, int, float, complex, str, bytes):
+        return (value_type, value)
+    if value_type in (slice, range):
+        return (value_type, value.start, value.stop, value.step)
+    if isinstance(value, (type, types.ModuleType)):
+        return _OpaqueValue()
     seen = set() if _seen is None else _seen
     if callable(value):
         obj_id = id(value)
@@ -296,7 +337,7 @@ def _snapshot_attr(value, _seen=None, _depth=0):
             fp_hook = getattr(value, "configuration_fingerprint", None)
             if callable(fp_hook):
                 return (
-                    type(value),
+                    value_type,
                     obj_id,
                     "__configuration_fingerprint__",
                     _snapshot_attr(fp_hook(), seen, _depth + 1),
@@ -307,14 +348,14 @@ def _snapshot_attr(value, _seen=None, _depth=0):
                 owner_fp = getattr(bound_self, "configuration_fingerprint", None)
                 if callable(owner_fp):
                     return (
-                        type(value),
+                        value_type,
                         id(bound_self),
                         id(bound_func),
                         "__configuration_fingerprint__",
                         _snapshot_attr(owner_fp(), seen, _depth + 1),
                     )
                 return _OpaqueValue()
-            if isinstance(value, functools.partial):
+            if value_type is functools.partial:
                 return (
                     functools.partial,
                     _snapshot_attr(value.func, seen, _depth + 1),
@@ -327,23 +368,102 @@ def _snapshot_attr(value, _seen=None, _depth=0):
                     for cell in (value.__closure__ or ())
                 )
                 return (types.FunctionType, value.__code__, cells)
-            backend_meta = getattr(value, "__simcoon_backend__", None)
-            if (
-                isinstance(backend_meta, dict)
-                and "name" in backend_meta
-                and "laws" in backend_meta
-            ):
-                return (
-                    "simcoon_backend",
-                    obj_id,
-                    _snapshot_attr(backend_meta, seen, _depth + 1),
-                )
             sim_mod = sys.modules.get("simcoon")
             if sim_mod is not None and value is getattr(sim_mod, "umat", None):
                 return ("simcoon.umat", obj_id)
             return _OpaqueValue()
         finally:
             seen.remove(obj_id)
+    if isinstance(value, enum.Enum):
+        return (value_type, value.name, _snapshot_attr(value.value, seen, _depth + 1))
+    if isinstance(value, np.void):
+        if value.dtype.names:
+            return (
+                np.void,
+                str(value.dtype),
+                tuple(
+                    (name, _snapshot_attr(value[name], seen, _depth + 1))
+                    for name in value.dtype.names
+                ),
+            )
+        return (np.void, str(value.dtype), bytes(value))
+    if isinstance(value, np.generic):
+        item = value.item()
+        if type(item) in (bool, int, float, complex, str, bytes):
+            return (value_type, item)
+        return (value_type, str(value.dtype), value.tobytes())
+    if value_type is np.ndarray:
+        return _snapshot_ndarray(value, seen, _depth)
+    if isinstance(value, np.ndarray):
+        return (
+            value_type,
+            _snapshot_ndarray(np.asarray(value), seen, _depth),
+            _snapshot_object_state(value, seen, _depth + 1),
+        )
+    if value_type in (tuple, list, dict, set, frozenset, collections.OrderedDict):
+        obj_id = id(value)
+        if obj_id in seen:
+            return ("cycle", obj_id)
+        seen.add(obj_id)
+        try:
+            if value_type in (tuple, list):
+                return (
+                    value_type,
+                    tuple(_snapshot_attr(item, seen, _depth + 1) for item in value),
+                )
+            if value_type is dict:
+                return (
+                    dict,
+                    frozenset(
+                        (
+                            _snapshot_attr(k, seen, _depth + 1),
+                            _snapshot_attr(v, seen, _depth + 1),
+                        )
+                        for k, v in value.items()
+                    ),
+                )
+            if value_type is collections.OrderedDict:
+                return (
+                    collections.OrderedDict,
+                    tuple(
+                        (
+                            _snapshot_attr(k, seen, _depth + 1),
+                            _snapshot_attr(v, seen, _depth + 1),
+                        )
+                        for k, v in value.items()
+                    ),
+                )
+            return (
+                value_type,
+                frozenset(_snapshot_attr(item, seen, _depth + 1) for item in value),
+            )
+        finally:
+            seen.remove(obj_id)
+    if isinstance(value, (tuple, list, dict, set, frozenset)):
+        obj_id = id(value)
+        if obj_id in seen:
+            return ("cycle", obj_id)
+        seen.add(obj_id)
+        try:
+            if isinstance(value, dict):
+                base_snap = frozenset(
+                    (
+                        _snapshot_attr(k, seen, _depth + 1),
+                        _snapshot_attr(v, seen, _depth + 1),
+                    )
+                    for k, v in dict.items(value)
+                )
+            elif isinstance(value, (tuple, list)):
+                base_snap = tuple(
+                    _snapshot_attr(item, seen, _depth + 1) for item in value
+                )
+            else:
+                base_snap = frozenset(
+                    _snapshot_attr(item, seen, _depth + 1) for item in value
+                )
+        finally:
+            seen.remove(obj_id)
+        return (value_type, base_snap, _snapshot_object_state(value, seen, _depth + 1))
     return _snapshot_object_state(value, seen, _depth + 1)
 
 

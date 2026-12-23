@@ -1783,3 +1783,231 @@ def test_external_solver_rejects_invalid_norm_type():
             increment_solver=lambda p, m, t: (exact, 1),
         )
         np.testing.assert_allclose(pb.get_dof_solution(), exact, atol=1e-12)
+
+
+def test_standard_simcoon_providers_pass_resident_install_and_reuse():
+    import simcoon
+
+    fd.ModelingSpace("2Dplane")
+    mesh = fd.mesh.rectangle_mesh(3, 3, elm_type="tri3")
+    props = np.array([210000.0, 0.3, 0.0])
+
+    # Solve reference host problem at t=0.5 and t=1.0.
+    pb_ref = fd.problem.NonLinear(
+        fd.Assembly.create(
+            fd.weakform.StressEquilibrium(fd.constitutivelaw.Simcoon("ELISO", props)),
+            mesh,
+            n_elm_gp=1,
+        )
+    )
+    pb_ref.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
+    pb_ref.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 1e-4)
+    pb_ref.set_solver("direct_scipy")
+    pb_ref.set_nr_criterion("Force")
+    pb_ref.nlsolve(t0=0.0, dt=0.5, tmax=0.5, update_dt=False, print_info=0)
+    sol1 = pb_ref.get_dof_solution().copy()
+    f1 = pb_ref.get_ext_forces().copy()
+    pb_ref.nlsolve(t0=0.5, dt=0.5, tmax=1.0, update_dt=False, print_info=0)
+    sol2 = pb_ref.get_dof_solution().copy()
+    f2 = pb_ref.get_ext_forces().copy()
+
+    class TwoStageResident(IncrementAssembly):
+        def __init__(self, pb):
+            super().__init__(pb)
+            self.stage = 0
+
+        def solve_trial(self, pb, limit, tolerance):
+            self.stage += 1
+            if self.stage == 1:
+                self.force = f1
+                return sol1, 1
+            self.force = f2
+            return sol2, 1
+
+        def internal_force(self):
+            return self.force
+
+        def accept(self, pb):
+            return {}
+
+    def make_provider(meta):
+        def provider(*args, **kwargs):
+            return simcoon.umat(*args, **kwargs)
+
+        provider.__simcoon_backend__ = meta
+        return provider
+
+    mapping_provider = make_provider(
+        {"name": "demo_map", "standard_umats": ["ELISO"], "devices": ("cpu",)}
+    )
+    info_provider = make_provider(
+        simcoon.UmatBackendInfo(
+            name="demo_info", standard_umats=frozenset({"ELISO"}), devices=("cpu",)
+        )
+    )
+    wrong_law_provider = make_provider(
+        {"name": "demo_other", "standard_umats": ["EPICP"], "devices": ("cpu",)}
+    )
+
+    # Both documented metadata forms succeed across multi-stage resident reuse.
+    for prov in (mapping_provider, info_provider, simcoon.umat):
+        law = fd.constitutivelaw.Simcoon("ELISO", props, umat=prov)
+        pb = fd.problem.NonLinear(
+            fd.Assembly.create(fd.weakform.StressEquilibrium(law), mesh, n_elm_gp=1)
+        )
+        pb.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
+        pb.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 1e-4)
+        pb.set_nr_criterion("Force")
+        res = TwoStageResident(pb)
+        pb.change_assembly(res, update=False)
+        pb.nlsolve(
+            t0=0.0,
+            dt=0.5,
+            tmax=0.5,
+            update_dt=False,
+            print_info=0,
+            increment_solver=res,
+        )
+        pb.nlsolve(
+            t0=0.5,
+            dt=0.5,
+            tmax=1.0,
+            update_dt=False,
+            print_info=0,
+            increment_solver=res,
+        )
+        np.testing.assert_allclose(pb.get_dof_solution(), sol2, atol=1e-12)
+
+    # Provider that does not declare ELISO in standard_umats is rejected as opaque.
+    law_bad = fd.constitutivelaw.Simcoon("ELISO", props, umat=wrong_law_provider)
+    pb_bad = fd.problem.NonLinear(
+        fd.Assembly.create(fd.weakform.StressEquilibrium(law_bad), mesh, n_elm_gp=1)
+    )
+    pb_bad.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
+    pb_bad.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 1e-4)
+    pb_bad.set_nr_criterion("Force")
+    res_bad = TwoStageResident(pb_bad)
+    pb_bad.change_assembly(res_bad, update=False)
+    with pytest.raises(RuntimeError, match="opaque|cannot be verified"):
+        pb_bad.nlsolve(
+            t0=0.0,
+            dt=0.5,
+            tmax=0.5,
+            update_dt=False,
+            print_info=0,
+            increment_solver=res_bad,
+        )
+
+
+def test_class_level_callable_and_callable_dict_subclass_are_rejected(monkeypatch):
+    ref = plate()
+    exact = solve(ref)
+    force = ref.get_ext_forces().copy()
+    TrackedResident = _tracked_resident_class(exact, force)
+
+    # 1) Mutable callable stored as a constitutive-law class attribute is opaque.
+    class MutableScale:
+        def __init__(self, scale):
+            self.scale = scale
+
+        def __call__(self):
+            return self.scale
+
+    class ClassCallableElastic(fd.constitutivelaw.ElasticIsotrop):
+        scale_fn = MutableScale(1.0)
+
+    fd.ModelingSpace("2Dplane")
+    mesh = fd.mesh.rectangle_mesh(5, 5, elm_type="tri3")
+    pb_cls = fd.problem.NonLinear(
+        fd.Assembly.create(
+            fd.weakform.StressEquilibrium(ClassCallableElastic(1e3, 0.3)),
+            mesh,
+            n_elm_gp=1,
+        )
+    )
+    pb_cls.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
+    pb_cls.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 1e-2)
+    pb_cls.set_nr_criterion("Force")
+    res_cls = TrackedResident(pb_cls)
+    pb_cls.change_assembly(res_cls, update=False)
+    ClassCallableElastic.scale_fn.scale = 10.0
+    with pytest.raises(RuntimeError, match="opaque|cannot be verified"):
+        pb_cls.nlsolve(
+            dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res_cls
+        )
+
+    # Named non-resident factory is also NOT cached when class-level callable is present.
+    calls = []
+
+    def named_factory(problem, **options):
+        calls.append(len(calls))
+        return lambda p, m, t: (p.t_fact * exact, 1)
+
+    monkeypatch.setattr(
+        "fedoo.problem.non_linear._load_solver", lambda group, name: named_factory
+    )
+    pb_named = fd.problem.NonLinear(
+        fd.Assembly.create(
+            fd.weakform.StressEquilibrium(ClassCallableElastic(1e3, 0.3)),
+            mesh,
+            n_elm_gp=1,
+        )
+    )
+    pb_named.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
+    pb_named.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 1e-2)
+    pb_named.set_nr_criterion("Force")
+    pb_named.nlsolve(
+        t0=0.0,
+        dt=0.5,
+        tmax=0.5,
+        update_dt=False,
+        print_info=0,
+        increment_solver="cls_test",
+    )
+    pb_named.nlsolve(
+        t0=0.5,
+        dt=0.5,
+        tmax=1.0,
+        update_dt=False,
+        print_info=0,
+        increment_solver="cls_test",
+    )
+    assert len(calls) == 2
+
+    # 2) Callable dict subclass used as hardening function is rejected as opaque.
+    class CallableDictHardening(dict):
+        def __init__(self, modulus):
+            super().__init__()
+            self.modulus = modulus
+
+        def __call__(self, p):
+            return self.modulus * np.asarray(p)
+
+    class CallableDictDeriv(dict):
+        def __init__(self, modulus):
+            super().__init__()
+            self.modulus = modulus
+
+        def __call__(self, p):
+            return np.full_like(np.asarray(p, dtype=float), self.modulus)
+
+    ep_dict = fd.constitutivelaw.ElastoPlasticity(1e3, 0.3, 10.0)
+    h_dict = CallableDictHardening(100.0)
+    dh_dict = CallableDictDeriv(100.0)
+    ep_dict.set_hardening_function(
+        "user", hardening_function=h_dict, hardening_function_derivative=dh_dict
+    )
+    pb_dict = fd.problem.NonLinear(
+        fd.Assembly.create(fd.weakform.StressEquilibrium(ep_dict), mesh, n_elm_gp=1)
+    )
+    pb_dict.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
+    pb_dict.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 1e-2)
+    pb_dict.set_nr_criterion("Force")
+    res_dict = TrackedResident(pb_dict)
+    pb_dict.change_assembly(res_dict, update=False)
+    h_dict.modulus = 1000.0
+    dh_dict.modulus = 1000.0
+    with pytest.raises(RuntimeError, match="opaque|cannot be verified"):
+        pb_dict.nlsolve(
+            dt=0.5, tmax=1.0, update_dt=False, print_info=0, increment_solver=res_dict
+        )

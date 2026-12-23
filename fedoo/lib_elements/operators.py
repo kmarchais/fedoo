@@ -383,6 +383,14 @@ def element_operators(elm_type, nodes, elements, n_elm_gp=None):
             rule.inv_jacobian_matrix @ rule.shape_function_derivative_gp
         ).swapaxes(0, 1)
         weights = (rule.detJ * rule.w_pg).T
-    if not np.isfinite(gradients).all() or not np.isfinite(weights).all():
+        expected_sign = np.sign(rule.w_pg)[:, None]
+        total_measure = np.sum(weights, axis=0)
+    if (
+        not np.isfinite(gradients).all()
+        or not np.isfinite(weights).all()
+        or not np.isfinite(total_measure).all()
+        or np.any(np.sign(weights) != expected_sign)
+        or np.any(total_measure <= 0.0)
+    ):
         raise ValueError("Invalid element Jacobian")
     return gradients, weights

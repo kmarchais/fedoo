@@ -226,6 +226,28 @@ def test_signed_simplex_quadrature_rules_reproduce_affine_gradients(
     )
 
 
+def test_underflowed_signed_tet_quadrature_weights_are_rejected():
+    # Affine FP64 tetrahedron whose volume is exactly representable (5e-324):
+    # 1-pt rule retains positive measure, whereas 4-pt underflows to all zeros
+    # and 5-pt integrates to -5e-324 and must both be rejected.
+    tiny_tet = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [2.0**-357, 0.0, 0.0],
+            [0.0, 2.0**-357, 0.0],
+            [0.0, 0.0, 1.5 * (2.0**-358)],
+        ],
+        dtype=float,
+    )
+    grad1, weights1 = element_operators("tet4", tiny_tet, [[0, 1, 2, 3]], 1)
+    assert (
+        np.isfinite(grad1).all() and weights1.shape == (1, 1) and weights1[0, 0] > 0.0
+    )
+    for count in (4, 5):
+        with pytest.raises(ValueError, match="Jacobian"):
+            element_operators("tet4", tiny_tet, [[0, 1, 2, 3]], count)
+
+
 @pytest.mark.parametrize("kind", ["tri3", "tri3r"])
 def test_constant_triangle_gradients_match_full_quadrature(kind):
     nodes = np.array([[0.3, -1.5], [2, 1], [1, 4], [3, 5]])
