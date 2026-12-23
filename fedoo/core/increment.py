@@ -99,12 +99,14 @@ def check_simcoon_material(
     allowed_ncp=("fischer_burmeister",),
     allowed_tangent_modes=(2, "auto"),
     allow_custom_umat=False,
+    allow_subclasses=False,
 ):
     """Validate Simcoon integration options before substituting a device kernel."""
     from fedoo.constitutivelaw.simcoon_umat import Simcoon
 
-    if not isinstance(law, Simcoon):
-        raise UnsupportedModelError("Requires a Simcoon constitutive law")
+    valid_type = isinstance(law, Simcoon) if allow_subclasses else type(law) is Simcoon
+    if not valid_type:
+        raise UnsupportedModelError("Requires a standard Simcoon constitutive law")
     if not allow_custom_umat and not law.uses_standard_umat:
         raise UnsupportedModelError(
             f"Custom UMAT evaluator for {law.umat_name!r} cannot be replaced silently"

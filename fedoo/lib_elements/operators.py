@@ -59,6 +59,19 @@ def element_operators(elm_type, nodes, elements, n_elm_gp=None):
     except np.linalg.LinAlgError as error:
         raise ValueError("Singular element Jacobian") from error
     signed_det = np.linalg.det(rule.jacobian_matrix)
+    if coordinates.shape[1] == 2 and cells.shape[1] == 4:
+        p0, p1, p2, p3 = coordinates[cells].transpose(1, 0, 2)
+        e01, e03 = p1 - p0, p3 - p0
+        e12, e32 = p2 - p1, p2 - p3
+        corners = 0.25 * np.column_stack(
+            (
+                e01[:, 0] * e03[:, 1] - e01[:, 1] * e03[:, 0],
+                e01[:, 0] * e12[:, 1] - e01[:, 1] * e12[:, 0],
+                e32[:, 0] * e12[:, 1] - e32[:, 1] * e12[:, 0],
+                e32[:, 0] * e03[:, 1] - e32[:, 1] * e03[:, 0],
+            )
+        )
+        signed_det = np.concatenate((signed_det, corners), axis=1)
     if (
         not np.isfinite(rule.detJ).all()
         or not np.isfinite(signed_det).all()

@@ -395,6 +395,37 @@ def test_unbalanced_fp32_forces_and_bad_err0_are_rejected():
             bad_pb.check_increment_solver()
 
 
+def test_tiny_fp64_forces_do_not_underflow_norm_to_zero():
+    solution = solve(plate())
+
+    class TinyFP64(IncrementAssembly):
+        def solve_trial(self, pb, limit, tolerance):
+            return pb.t_fact * solution, 1
+
+        def internal_force(self):
+            return np.full(self.committed.shape, 1e-200, dtype=np.float64)
+
+        def accept(self, pb):
+            pytest.fail("Unbalanced 1e-200 FP64 trial must not be accepted")
+
+    pb = plate()
+    solver = TinyFP64(pb)
+    pb.change_assembly(solver, update=False)
+    with pytest.raises(RuntimeError, match="not converged"):
+        solve(pb, solver)
+    # Check directly that compute_nr_error matches sqrt(n_free / n_dof) = sqrt(35/50).
+    pb2 = plate()
+    solver2 = TinyFP64(pb2)
+    pb2.change_assembly(solver2, update=False)
+    pb2.initialize()
+    pb2.apply_boundary_conditions(0.5, 0.0)
+    solver2.pending = True
+    solver2.update(pb2, "vector")
+    pb2._update_d()
+    expected = np.sqrt(len(pb2._dof_free) / pb2.n_dof)
+    np.testing.assert_allclose(pb2.compute_nr_error(), expected, rtol=1e-14)
+
+
 def test_displacement_check_rejects_swapped_variables_and_mismatched_elm_type():
     from fedoo.core.increment import UnsupportedModelError, check_displacement_problem
 
@@ -489,6 +520,15 @@ def test_check_simcoon_material_enforces_integration_options():
     with pytest.raises(UnsupportedModelError, match="Custom UMAT"):
         check_simcoon_material(custom)
 
+    class SubSimcoon(fd.constitutivelaw.Simcoon):
+        def _call_umat(self, *args, **kwargs):
+            return super()._call_umat(*args, **kwargs)
+
+    sub = SubSimcoon("EPICP", props, tangent_mode=2)
+    with pytest.raises(UnsupportedModelError, match="standard Simcoon"):
+        check_simcoon_material(sub)
+    assert check_simcoon_material(sub, allow_subclasses=True) is sub
+
 
 def test_named_resident_solver_reuses_across_stages_and_blocks_broken_fallback(
     monkeypatch,
@@ -559,3 +599,174 @@ def test_named_resident_solver_reuses_across_stages_and_blocks_broken_fallback(
         t0=0.0, dt=0.5, tmax=0.5, update_dt=False, print_info=0, increment_solver="demo"
     )
     assert len(created) == 2
+
+
+def test_cached_named_solver_detects_material_mutation_host_advance_and_option_mutation(
+    monkeypatch,
+):
+    reference = plate()
+    solution = solve(reference)
+    force = reference.get_ext_forces().copy()
+
+    # 1) Material mutation behind an active IncrementAssembly raises instead of reusing.
+    class ResidentCheck(IncrementAssembly):
+        def solve_trial(self, pb, limit, tolerance):
+            _, _, predictor = displacement_data(pb)
+            pull = pb.mesh.node_sets["right"][0]
+            scale = predictor[pull] / solution[pull]
+            self.force = scale * force
+            return scale * solution, 1
+
+        def internal_force(self):
+            return self.force
+
+        def accept(self, pb):
+            return {}
+
+    def resident_factory(problem):
+        solver = ResidentCheck(problem)
+        problem.change_assembly(solver, update=False)
+        return solver
+
+    monkeypatch.setattr(
+        "fedoo.problem.non_linear._load_solver", lambda *_: resident_factory
+    )
+    pb = plate()
+    right = pb.mesh.node_sets["right"]
+    pb.bc.remove(list(pb.bc.list_all())[-1])
+    s1 = pb.bc.add("Dirichlet", right, "DispX", 0.5e-2)
+    pb.nlsolve(
+        t0=0.0, dt=0.5, tmax=0.5, update_dt=False, print_info=0, increment_solver="demo"
+    )
+    pb.assembly.source.weakform.constitutivelaw.E = 2e3
+    pb.bc.remove(s1)
+    pb.bc.add("Dirichlet", right, "DispX", 1e-2)
+    with pytest.raises(RuntimeError, match="configuration changed"):
+        pb.nlsolve(
+            t0=0.5,
+            dt=0.5,
+            tmax=1.0,
+            update_dt=False,
+            print_info=0,
+            increment_solver="demo",
+        )
+
+    # 1b) Mutating Simcoon integrator or umat behind an active IncrementAssembly is rejected.
+    fd.ModelingSpace("2Dplane")
+    mesh_s = fd.mesh.rectangle_mesh(5, 5, elm_type="tri3")
+    props = np.array([210000.0, 0.3, 0.0, 250.0, 1000.0, 1.0])
+    for attr, value in (
+        ("integrator", "closest_point"),
+        ("umat", lambda *a, **kw: None),
+    ):
+        law = fd.constitutivelaw.Simcoon("EPICP", props, tangent_mode=2)
+        asm = fd.Assembly.create(fd.weakform.StressEquilibrium(law), mesh_s, n_elm_gp=1)
+        pb_s = fd.problem.NonLinear(asm)
+        pb_s.bc.add("Dirichlet", mesh_s.node_sets["left"], "Disp", 0)
+        bc_s = pb_s.bc.add("Dirichlet", mesh_s.node_sets["right"], "DispX", 1e-5)
+        pb_s.set_solver("direct_scipy")
+        pb_s.set_nr_criterion("Force")
+        ref_s = fd.problem.NonLinear(
+            fd.Assembly.create(
+                fd.weakform.StressEquilibrium(
+                    fd.constitutivelaw.Simcoon("EPICP", props, tangent_mode=2)
+                ),
+                mesh_s,
+                n_elm_gp=1,
+            )
+        )
+        ref_s.bc.add("Dirichlet", mesh_s.node_sets["left"], "Disp", 0)
+        ref_s.bc.add("Dirichlet", mesh_s.node_sets["right"], "DispX", 1e-5)
+        ref_s.set_solver("direct_scipy")
+        ref_s.set_nr_criterion("Force")
+        sol_s = solve(ref_s)
+        f_s = ref_s.get_ext_forces().copy()
+
+        class SimResident(IncrementAssembly):
+            def solve_trial(self, pb, limit, tolerance):
+                self.force = pb.t_fact * f_s
+                return pb.t_fact * sol_s, 1
+
+            def internal_force(self):
+                return self.force
+
+            def accept(self, pb):
+                return {}
+
+        def sim_factory(problem):
+            from fedoo.core.increment import check_simcoon_material
+
+            check_simcoon_material(problem.assembly.weakform.constitutivelaw)
+            solver = SimResident(problem)
+            problem.change_assembly(solver, update=False)
+            return solver
+
+        monkeypatch.setattr(
+            "fedoo.problem.non_linear._load_solver", lambda *_: sim_factory
+        )
+        pb_s.nlsolve(
+            t0=0.0,
+            dt=0.5,
+            tmax=0.5,
+            update_dt=False,
+            print_info=0,
+            increment_solver="sim_demo",
+        )
+        setattr(law, attr, value)
+        pb_s.bc.remove(bc_s)
+        pb_s.bc.add("Dirichlet", mesh_s.node_sets["right"], "DispX", 2e-5)
+        with pytest.raises(RuntimeError, match="configuration changed"):
+            pb_s.nlsolve(
+                t0=0.5,
+                dt=0.5,
+                tmax=1.0,
+                update_dt=False,
+                print_info=0,
+                increment_solver="sim_demo",
+            )
+
+    # 2) Intervening host solve or nested option mutation invalidates a cached non-resident solver.
+    seen_opts = []
+
+    def non_resident_factory(problem, *, cfg):
+        seen_opts.append(cfg["dtype"])
+        return Trial(solution)
+
+    monkeypatch.setattr(
+        "fedoo.problem.non_linear._load_solver", lambda *_: non_resident_factory
+    )
+    pb2 = plate()
+    opts = {"cfg": {"dtype": "fp32"}}
+    pb2.nlsolve(
+        t0=0.0,
+        dt=0.5,
+        tmax=0.5,
+        update_dt=False,
+        print_info=0,
+        increment_solver="demo",
+        increment_solver_options=opts,
+    )
+    opts["cfg"]["dtype"] = "fp64"
+    pb2.nlsolve(
+        t0=0.5,
+        dt=0.5,
+        tmax=1.0,
+        update_dt=False,
+        print_info=0,
+        increment_solver="demo",
+        increment_solver_options=opts,
+    )
+    assert seen_opts == ["fp32", "fp64"]
+
+    # Intervening host stage clears the cached named solver.
+    pb2.nlsolve(t0=1.0, dt=0.5, tmax=1.5, update_dt=False, print_info=0)
+    pb2.nlsolve(
+        t0=1.5,
+        dt=0.5,
+        tmax=2.0,
+        update_dt=False,
+        print_info=0,
+        increment_solver="demo",
+        increment_solver_options=opts,
+    )
+    assert seen_opts == ["fp32", "fp64", "fp64"]

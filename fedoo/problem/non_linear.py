@@ -14,6 +14,62 @@ from typing import Callable
 _FIELDS_ROUNDOFF = 1e3 * np.finfo(float).eps
 
 
+def _scaled_norm(values, norm_type):
+    """Compute a vector norm in FP64 without intermediate square under/overflow."""
+    arr = np.asarray(values, dtype=np.float64)
+    if arr.size == 0:
+        return 0.0
+    if not np.isfinite(arr).all():
+        return np.inf
+    if norm_type == 0:
+        return float(np.linalg.norm(arr, 0))
+    scale = float(np.max(np.abs(arr)))
+    if scale == 0.0:
+        return 0.0
+    return float(scale * np.linalg.norm(arr / scale, norm_type))
+
+
+def _freeze_option(value):
+    """Convert nested plain options into an immutable snapshot for cache keys."""
+    if value is None or isinstance(value, (bool, int, float, str, bytes)):
+        return True, (type(value), value)
+    if isinstance(value, (tuple, list)):
+        items = []
+        for item in value:
+            ok, frozen = _freeze_option(item)
+            if not ok:
+                return False, None
+            items.append(frozen)
+        return True, (type(value), tuple(items))
+    if isinstance(value, (set, frozenset)):
+        items = []
+        for item in value:
+            ok, frozen = _freeze_option(item)
+            if not ok:
+                return False, None
+            items.append(frozen)
+        return True, (type(value), frozenset(items))
+    if isinstance(value, dict):
+        pairs = []
+        for key, item in value.items():
+            ok_k, fk = _freeze_option(key)
+            ok_v, fv = _freeze_option(item)
+            if not (ok_k and ok_v):
+                return False, None
+            pairs.append((fk, fv))
+        return True, (dict, frozenset(pairs))
+    return False, None
+
+
+def _snapshot_attr(value):
+    """Return an equality-safe immutable summary of a model attribute."""
+    if value is None or isinstance(value, (bool, int, float, str, bytes, type)):
+        return (type(value), value)
+    if isinstance(value, np.ndarray):
+        return (np.ndarray, value.shape, str(value.dtype), value.tobytes())
+    return (object, id(value))
+
+
 class NonLinear(Problem):
     def __init__(self, assembly, nlgeom=False, name="MainProblem"):
         if isinstance(assembly, str):
@@ -464,7 +520,7 @@ class NonLinear(Problem):
         self._time_integrators_compiled = False
         if (
             self._named_increment_solver is not None
-            and self._named_increment_solver[2] is not assembling
+            and self._named_increment_solver[3] is not assembling
         ):
             self._named_increment_solver = None
         if update:
@@ -695,14 +751,7 @@ class NonLinear(Problem):
                     self.nr_errors = errors
                     return float(np.max(list(errors.values())))
                 # Reevaluate the current force scale at each Newton iteration in FP64.
-                err0 = float(
-                    np.linalg.norm(
-                        np.asarray(
-                            self.get_ext_forces(include_mpc=False), dtype=np.float64
-                        ),
-                        norm_type,
-                    )
-                )
+                err0 = _scaled_norm(self.get_ext_forces(include_mpc=False), norm_type)
                 if err0 == 0:
                     err0 = 1.0
             else:
@@ -711,10 +760,10 @@ class NonLinear(Problem):
                     raise ValueError("Force reference err0 must be finite and positive")
             if not np.isfinite(err0) or err0 <= 0:
                 return np.inf
-            residual = np.asarray(self._get_free_dof_residual(), dtype=np.float64)
-            if not np.isfinite(residual).all():
+            residual = _scaled_norm(self._get_free_dof_residual(), norm_type)
+            if not np.isfinite(residual):
                 return np.inf
-            return float(np.linalg.norm(residual, norm_type) / err0)
+            return float(residual / err0)
         else:  # self.nr_parameters['criterion'] == 'Work': work criterion
             # initialize the value of self._err0
             if self._err0 is None:
@@ -1543,12 +1592,45 @@ class NonLinear(Problem):
             if not np.isfinite(value) or value <= 0:
                 raise ValueError("Force reference err0 must be finite and positive")
 
-    @staticmethod
-    def _same_solver_options(left, right):
-        try:
-            return bool(left == right)
-        except Exception:
-            return False
+    def _model_fingerprint(self):
+        """Snapshot the active assembly, weakform and material configuration."""
+        from fedoo.core.increment import IncrementAssembly
+
+        source = (
+            self.__assembly.source
+            if isinstance(self.__assembly, IncrementAssembly)
+            else self.__assembly
+        )
+        weakform = getattr(source, "weakform", None)
+        law = getattr(weakform, "constitutivelaw", None)
+        return (
+            id(source),
+            id(getattr(source, "mesh", None)),
+            _snapshot_attr(getattr(source, "elm_type", None)),
+            _snapshot_attr(getattr(source, "n_elm_gp", None)),
+            _snapshot_attr(getattr(source, "mesh_change", None)),
+            _snapshot_attr(getattr(source, "mat_lumping", None)),
+            id(weakform),
+            type(weakform),
+            _snapshot_attr(getattr(weakform, "nlgeom", None)),
+            _snapshot_attr(getattr(self, "nlgeom", None)),
+            _snapshot_attr(getattr(weakform, "incompressibility", None)),
+            _snapshot_attr(getattr(weakform, "corate", None)),
+            id(law),
+            type(law),
+            _snapshot_attr(getattr(law, "umat", None)),
+            _snapshot_attr(getattr(law, "umat_name", None)),
+            _snapshot_attr(getattr(law, "integrator", None)),
+            _snapshot_attr(getattr(law, "ncp", None)),
+            _snapshot_attr(getattr(law, "tangent_mode", None)),
+            _snapshot_attr(getattr(law, "is_isotropic", None)),
+            _snapshot_attr(getattr(law, "local_frame", None)),
+            _snapshot_attr(getattr(law, "E", None)),
+            _snapshot_attr(getattr(law, "nu", None)),
+            _snapshot_attr(getattr(law, "props", None)),
+            _snapshot_attr(self.nr_parameters["criterion"]),
+            _snapshot_attr(self.nr_parameters["norm_type"]),
+        )
 
     def _external_increment(self, solver, max_subiter, tol_nr):
         """Check a trial against the full constraint map and Fedoo's residual."""
@@ -1704,9 +1786,15 @@ class NonLinear(Problem):
             Fedoo's committed state untouched.
 
             A name selects a factory from the ``fedoo.increment_solvers``
-            entry point group. Fedoo calls the factory once per solve, before
-            initialization. It receives the problem and returns a trial solver
-            or None to use Fedoo's own iterations.
+            entry point group. Fedoo calls the factory before initialization
+            and reuses the returned solver across subsequent ``nlsolve`` stages
+            when called with the same name, equivalent immutable options, and
+            an unchanged assembly, weakform and material configuration. Reuse
+            is invalidated by :meth:`reset`, :meth:`change_assembly`, or an
+            intervening stage run with another solver or host iterations.
+            Changing the model or material configuration while an external
+            :class:`~fedoo.core.increment.IncrementAssembly` is active requires
+            :meth:`reset` first.
         increment_solver_options : dict, optional
             Keyword arguments for a named factory, e.g. ``{"device": "cpu"}``.
         """
@@ -1762,42 +1850,64 @@ class NonLinear(Problem):
         else:
             next_time = self.tmax  # next_time is the next exact time where the algorithm have to stop for output purpose
 
+        from fedoo.core.increment import IncrementAssembly
+
+        pending_cache = None
         if isinstance(increment_solver, str):
             solver_name = increment_solver.lower()
             options = dict(increment_solver_options or {})
+            freezable, frozen_options = _freeze_option(options)
+            fingerprint = self._model_fingerprint()
             cached = self._named_increment_solver
             if (
                 cached is not None
+                and freezable
                 and cached[0] == solver_name
-                and self._same_solver_options(cached[1], options)
+                and cached[1] == frozen_options
+                and cached[2] == fingerprint
             ):
-                increment_solver = cached[2]
+                increment_solver = cached[3]
+                validate_reuse = getattr(increment_solver, "validate_reuse", None)
+                if validate_reuse is not None:
+                    validate_reuse(self)
             else:
+                if (
+                    isinstance(self.__assembly, IncrementAssembly)
+                    and cached is not None
+                    and cached[0] == solver_name
+                    and freezable
+                    and cached[1] == frozen_options
+                    and cached[2] != fingerprint
+                ):
+                    raise RuntimeError(
+                        "Model or material configuration changed while an external "
+                        "IncrementAssembly is active; reset the problem first"
+                    )
+                self._named_increment_solver = None
                 factory = _load_solver("fedoo.increment_solvers", solver_name)
                 increment_solver = factory(self, **options)
                 if increment_solver is not None and not callable(increment_solver):
                     raise TypeError(
                         "An increment solver factory must return a callable or None"
                     )
-                if increment_solver is not None:
-                    self._named_increment_solver = (
-                        solver_name,
-                        options,
-                        increment_solver,
-                    )
+                if increment_solver is not None and freezable:
+                    pending_cache = (solver_name, frozen_options, increment_solver)
         elif increment_solver_options is not None:
             raise TypeError(
                 "increment_solver_options requires a named increment_solver"
             )
+        else:
+            if (
+                self._named_increment_solver is not None
+                and increment_solver is not self._named_increment_solver[3]
+            ):
+                self._named_increment_solver = None
 
-        if increment_solver is None:
-            from fedoo.core.increment import IncrementAssembly
-
-            if isinstance(self.__assembly, IncrementAssembly):
-                raise RuntimeError(
-                    "Cannot run host iterations while an external IncrementAssembly "
-                    "is active; pass the active increment_solver or reset the problem first"
-                )
+        if increment_solver is None and isinstance(self.__assembly, IncrementAssembly):
+            raise RuntimeError(
+                "Cannot run host iterations while an external IncrementAssembly "
+                "is active; pass the active increment_solver or reset the problem first"
+            )
 
         commit = rollback = None
         if increment_solver is not None:
@@ -1821,6 +1931,13 @@ class NonLinear(Problem):
                 "solve, but they are only compiled when the problem "
                 "initializes. Create a new problem for the transient stage "
                 "(the assembly can be reused)."
+            )
+        if pending_cache is not None:
+            self._named_increment_solver = (
+                pending_cache[0],
+                pending_cache[1],
+                self._model_fingerprint(),
+                pending_cache[2],
             )
 
         restart = False  # bool to know if the iteration is another attempt

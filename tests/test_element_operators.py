@@ -53,6 +53,11 @@ def test_folded_quad_is_rejected_while_clockwise_quad_succeeds():
     with pytest.raises(ValueError, match="Jacobian"):
         element_operators("quad4", folded, [[0, 1, 2, 3]])
 
+    concave = np.array([[0.0, 0.0], [1.0, 0.0], [0.4, 0.4], [0.0, 1.0]])
+    for kind, count in (("quad4", 4), ("quad4", 1), ("quad4r", 1)):
+        with pytest.raises(ValueError, match="Jacobian"):
+            element_operators(kind, concave, [[0, 1, 2, 3]], count)
+
     cw = np.array([[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]])
     grad, weights = element_operators("quad4", cw, [[0, 1, 2, 3]])
     np.testing.assert_allclose(weights.sum(), 1.0, atol=1e-14)
