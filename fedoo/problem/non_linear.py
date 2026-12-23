@@ -7,14 +7,8 @@ from fedoo.core.time_evolution import normalize_time_evolution
 from fedoo.problem.line_search import line_search, _line_search_manager
 from fedoo.core.base import InvalidKinematicStateError, _load_solver
 from fedoo.core.increment import IncrementAssembly, _checked_vector
-from ._configuration import (
-    NamedSolver,
-    copy_options,
-    model_key,
-    options_key,
-)
 import warnings
-from typing import Callable
+from typing import Callable, NamedTuple
 
 
 # measured floor of a residual: 0.2 eps |A||x| (20 eps in finite strain)
@@ -51,6 +45,28 @@ def _validate_reuse(solver, problem):
     validate = getattr(solver, "validate_reuse", None)
     if validate is not None:
         validate(problem)
+
+
+class _NamedSolver(NamedTuple):
+    name: str
+    options: dict
+    solver: Callable
+
+    def matches(self, name, options):
+        # Never compare arrays, device handles or arbitrary user objects by value.
+        return (
+            self.name == name
+            and self.options.keys() == options.keys()
+            and all(
+                value is options[key]
+                or (
+                    type(value) in (str, bool, int, float)
+                    and type(value) is type(options[key])
+                    and value == options[key]
+                )
+                for key, value in self.options.items()
+            )
+        )
 
 
 class NonLinear(Problem):
@@ -106,7 +122,7 @@ class NonLinear(Problem):
         self._t_fact_inc = None  # frozen t_fact for the current increment
         self._force_elastic_next_iter = False  # flag to force the use of elastic matrix
         self._named_increment_solver = None
-        self._reset_epoch = 0
+        self._increment_revision = 0
 
         self.__assembly = assembly
         super().__init__(A, B, D, assembly.mesh, name, assembly.space)
@@ -488,11 +504,25 @@ class NonLinear(Problem):
 
         self._err0 = self.nr_parameters["err0"]  # initial error for NR error estimation
         self._t_fact_inc = None
-        self._named_increment_solver = None
-        self._reset_epoch += 1
+        self.invalidate_increment_solver()
         self.t0 = 0
         self.tmax = 1
         self.__iter = 0
+
+    def invalidate_increment_solver(self):
+        """Discard the named solver and mark existing resident history stale.
+
+        Call this before editing a mesh, weak form, material, callback dependency
+        or mutable solver option in place. Ordinary load changes need no notice.
+        Fedoo does not inspect those objects for changes. A running external
+        stage stops before the next trial or commit. Accepted results stay
+        available. Call reset() before restarting a resident analysis.
+
+        This does not rebuild the mesh or transfer material history. Recreate
+        any plain callable you supplied directly if it cached the old model.
+        """
+        self._named_increment_solver = None
+        self._increment_revision += 1
 
     def change_assembly(self, assembling, update=True):
         """
@@ -501,13 +531,17 @@ class NonLinear(Problem):
         if isinstance(assembling, str):
             assembling = Assembly[assembling]
 
+        if assembling is not self.__assembly:
+            # Installing a resident wraps the current model without replacing it.
+            if (
+                isinstance(assembling, IncrementAssembly)
+                and assembling.source is self.__assembly
+            ):
+                self._named_increment_solver = None
+            else:
+                self.invalidate_increment_solver()
         self.__assembly = assembling
         self._time_integrators_compiled = False
-        if (
-            self._named_increment_solver is not None
-            and self._named_increment_solver.solver is not assembling
-        ):
-            self._named_increment_solver = None
         if update:
             self.update()
 
@@ -1577,83 +1611,49 @@ class NonLinear(Problem):
         if self.nr_parameters["err0"] is not None:
             _force_scale(self.nr_parameters["err0"])
 
-    def _model_fingerprint(self, source=None):
-        if source is None:
-            source = self.__assembly
-            if isinstance(source, IncrementAssembly):
-                source = source.source
-        return model_key(source, self.nlgeom, self.nr_parameters)
+    def _check_increment_revision(self, revision):
+        if revision != self._increment_revision:
+            raise RuntimeError(
+                "Increment solver invalidated. Reset the problem before reusing resident history"
+            )
 
-    def _check_resident_state(self):
-        """Return the active assembly only if it still owns the current history."""
+    def _resident_assembly(self):
         resident = self.__assembly
         if not isinstance(resident, IncrementAssembly):
             return None
-        if resident._reset_epoch != self._reset_epoch:
-            raise RuntimeError(
-                "Cannot reuse an IncrementAssembly after problem.reset()"
-            )
-        if resident.problem is not self or resident._expected_iter != self.n_iter:
+        if resident.problem is not self:
+            raise RuntimeError("IncrementAssembly belongs to a different problem")
+        self._check_increment_revision(resident._revision)
+        if resident._expected_iter != self.n_iter:
             raise RuntimeError("IncrementAssembly is out of sync with problem history")
-        if resident._model_fingerprint is None:
-            raise RuntimeError(
-                "Model configuration cannot be verified. Implement configuration_fingerprint() "
-                "for opaque dependencies or use host iterations"
-            )
-        if resident._model_fingerprint != self._model_fingerprint():
-            raise RuntimeError("Model configuration changed. Reset the problem first")
-        if resident._retained_options is not None:
-            key, options = resident._retained_options
-            if key is None:
-                raise RuntimeError(
-                    "Solver options cannot be verified. Implement configuration_fingerprint()"
-                )
-            if key != options_key(options):
-                raise RuntimeError("Solver options changed. Reset the problem first")
         return resident
 
-    def _resolve_increment_solver(self, name, options, resident):
-        """Reuse only an unchanged named solver. A factory may install an assembly."""
-        cached = self._named_increment_solver
-        options = dict(options or {})
-        key = options_key(options)
-        if cached is not None:
-            model = (
-                resident._model_fingerprint
-                if resident is not None
-                else self._model_fingerprint()
-            )
-            if cached.matches(name, key, model):
-                return cached.solver, cached
-
-        factory = _load_solver("fedoo.increment_solvers", name)
-        if key is not None:
-            options = copy_options(options)
-        solver = factory(self, **options)
-        if solver is None:
-            return None, None
-        if not callable(solver):
-            raise TypeError(
-                "An increment solver factory must return a callable or None"
-            )
-        if isinstance(self.__assembly, IncrementAssembly) and options:
-            self.__assembly._retained_options = (key, options)
-        named = NamedSolver(name, key, solver, options) if key is not None else None
-        return solver, named
-
     def _prepare_increment_solver(self, solver, options):
-        """Resolve a stage and keep one owner for commit and rollback."""
-        resident = self._check_resident_state()
+        """A resident owns commit and rollback even when a factory wraps it."""
+        resident = self._resident_assembly()
         named = self._named_increment_solver
         reused = False
         if isinstance(solver, str):
-            solver, entry = self._resolve_increment_solver(
-                solver.lower(), options, resident
-            )
-            reused = entry is not None and entry is named
-            named = entry
-            if self.__assembly is not resident:
-                resident = self._check_resident_state()
+            name = solver.lower()
+            options = dict(options or {})
+            if named is not None and named.matches(name, options):
+                solver = named.solver
+                reused = True
+            else:
+                if resident is not None and (named is not None or resident._used):
+                    raise RuntimeError(
+                        "Reset the active IncrementAssembly before changing solver or options"
+                    )
+                factory = _load_solver("fedoo.increment_solvers", name)
+                solver = factory(self, **options)
+                resident = self._resident_assembly()
+                if solver is not None and not callable(solver):
+                    raise TypeError(
+                        "An increment solver factory must return a callable or None"
+                    )
+                named = (
+                    _NamedSolver(name, options, solver) if solver is not None else None
+                )
         elif options is not None:
             raise TypeError(
                 "increment_solver_options requires a named increment_solver"
@@ -1668,9 +1668,10 @@ class NonLinear(Problem):
         if solver is not None:
             self.check_increment_solver()
         if resident is not None:
-            if type(
-                resident
-            ).commit is not IncrementAssembly.commit or "commit" in vars(resident):
+            if (
+                "commit" in vars(resident)
+                or type(resident).commit is not IncrementAssembly.commit
+            ):
                 raise TypeError(
                     "IncrementAssembly subclasses must override accept(), not commit()"
                 )
@@ -1685,14 +1686,15 @@ class NonLinear(Problem):
             _validate_reuse(resident, self)
         return solver, resident, named
 
-    def _external_increment(self, solver, max_subiter, tol_nr):
+    def _external_increment(self, solver, max_subiter, tol_nr, revision):
         """Check a trial against the full constraint map and Fedoo's residual."""
         self.check_increment_solver()
         self._alpha = 1
         self.apply_boundary_conditions(self.t_fact, self.t_fact_old)
-        self._check_resident_state()
+        self._check_increment_revision(revision)
         try:
             total, count = solver(self, max_subiter, tol_nr)
+            self._check_increment_revision(revision)
         except InvalidKinematicStateError:
             return False, 0, np.inf
         if (
@@ -1863,18 +1865,16 @@ class NonLinear(Problem):
 
             A name selects a factory from the ``fedoo.increment_solvers``
             entry point group. Fedoo calls the factory before initialization
-            and reuses the returned solver across subsequent ``nlsolve`` stages
-            when called with the same name, equivalent immutable options, and
-            an unchanged assembly, weakform and material configuration. Reuse
-            is invalidated by :meth:`reset`, :meth:`change_assembly`, or an
-            intervening stage run with another solver or host iterations.
-            Changing the model or material configuration while an external
-            :class:`~fedoo.core.increment.IncrementAssembly` is active requires
-            :meth:`reset` first. Custom materials, callbacks and opaque options must
-            implement ``configuration_fingerprint()`` for reuse. Return plain
-            values covering every parameter that affects the solver, including
-            inherited parameters and external dependencies. Exclude trial and
-            committed history. Fedoo checks the key before each resident trial.
+            and reuses the solver for the same name and options across stages.
+            Strings, booleans, integers and floats match by type and value.
+            Other option values must be the same objects. Keep model inputs
+            and options fixed or call :meth:`invalidate_increment_solver`
+            before editing them. Plugins may implement validate_reuse(problem)
+            to check their own dependencies at stage boundaries.
+
+            An intervening host solve, assembly replacement or :meth:`reset`
+            clears the cache. Reset the problem before changing solvers or
+            options when an IncrementAssembly holds the committed history.
         increment_solver_options : dict, optional
             Keyword arguments for a named factory, e.g. ``{"device": "cpu"}``.
         """
@@ -1930,6 +1930,7 @@ class NonLinear(Problem):
         else:
             next_time = self.tmax  # next_time is the next exact time where the algorithm have to stop for output purpose
 
+        revision = self._increment_revision
         increment_solver, resident, named = self._prepare_increment_solver(
             increment_solver, increment_solver_options
         )
@@ -1954,15 +1955,8 @@ class NonLinear(Problem):
                 "initializes. Create a new problem for the transient stage "
                 "(the assembly can be reused)."
             )
-        # Host initialization may settle the material configuration.
-        if named is not None and named.model is None:
-            named.model = (
-                resident._model_fingerprint
-                if resident is not None
-                else self._model_fingerprint()
-            )
-            if named.model is None or options_key(named.options) != named.key:
-                named = None
+        if increment_solver is not None:
+            self._check_increment_revision(revision)
         self._named_increment_solver = named
 
         restart = False  # bool to know if the iteration is another attempt
@@ -2008,8 +2002,9 @@ class NonLinear(Problem):
                     )
                 else:
                     convergence, nb_nr_iter, error = self._external_increment(
-                        increment_solver, max_subiter, tol_nr
+                        increment_solver, max_subiter, tol_nr, revision
                     )
+                    self._check_increment_revision(revision)
                 if convergence and max_increment:
                     increment_ratio, limited = self._increment_ratio(max_increment)
                 accepted = convergence and increment_ratio <= 1

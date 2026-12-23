@@ -556,8 +556,7 @@ def test_named_resident_solver_reuses_across_stages_and_blocks_broken_fallback(
     StageAssembly = _tracked_resident_class(solution, force)
 
     def factory(problem, *, fallback="raise"):
-        if fallback == "cpu" and problem._initialized:
-            return None
+        assert fallback == "raise"
         solver = StageAssembly(problem)
         problem.change_assembly(solver, update=False)
         created.append(solver)
@@ -579,8 +578,7 @@ def test_named_resident_solver_reuses_across_stages_and_blocks_broken_fallback(
     assert len(created) == 1
     np.testing.assert_allclose(pb.get_dof_solution(), solution, atol=1e-12)
 
-    # A fallback returning None while IncrementAssembly is still installed fails loudly
-    # without destroying the cached solver so retrying the original name still works.
+    # A different configuration must fail before invoking the factory or losing history.
     with pytest.raises(RuntimeError, match="IncrementAssembly"):
         run_stage(
             pb, "demo", t0=1.0, tmax=1.5, increment_solver_options={"fallback": "cpu"}
@@ -597,203 +595,75 @@ def test_named_resident_solver_reuses_across_stages_and_blocks_broken_fallback(
     assert len(created) == 2
 
 
-def test_cached_named_solver_detects_material_mutation_host_advance_and_option_mutation(
-    monkeypatch,
-):
-    reference = plate()
-    solution = solve(reference)
-    force = reference.get_ext_forces().copy()
+def test_resident_rejects_reuse_after_invalidation_and_can_restart(monkeypatch):
+    Resident = _plate_resident_class()
+    created = []
 
-    # 1) Material mutation behind an active IncrementAssembly raises instead of reusing.
-    ResidentCheck = _tracked_resident_class(solution, force)
+    def factory(problem):
+        resident = Resident(problem)
+        problem.change_assembly(resident, update=False)
+        created.append(resident)
+        return resident
 
-    def resident_factory(problem):
-        solver = ResidentCheck(problem)
-        problem.change_assembly(solver, update=False)
-        return solver
+    monkeypatch.setattr("fedoo.problem.non_linear._load_solver", lambda *_: factory)
+    problem = plate()
+    run_stage(problem, "demo", tmax=0.5)
+    accepted = problem.get_dof_solution().copy()
+    problem.invalidate_increment_solver()
+    for solver in ("demo", created[0]):
+        with pytest.raises(RuntimeError, match="invalidated"):
+            run_stage(problem, solver, t0=0.5)
+    assert len(created) == 1 and created[0].commits == 1
+    np.testing.assert_array_equal(problem.get_dof_solution(), accepted)
 
-    monkeypatch.setattr(
-        "fedoo.problem.non_linear._load_solver", lambda *_: resident_factory
-    )
-    pb = plate()
-    right = pb.mesh.node_sets["right"]
-    pb.bc.remove(list(pb.bc.list_all())[-1])
-    s1 = pb.bc.add("Dirichlet", right, "DispX", 0.5e-2)
-    run_stage(pb, "demo", t0=0.0, tmax=0.5)
-    pb.assembly.source.weakform.constitutivelaw.E = 2e3
-    pb.bc.remove(s1)
-    pb.bc.add("Dirichlet", right, "DispX", 1e-2)
-    with pytest.raises(RuntimeError, match="configuration changed"):
-        run_stage(pb, "demo", t0=0.5)
-    # Direct callable invocation must also be blocked after material mutation.
-    with pytest.raises(RuntimeError, match="configuration changed"):
-        run_stage(pb, pb.assembly, t0=0.5)
+    problem.reset()
+    run_stage(problem, "demo", t0=0.0)
+    assert len(created) == 2 and created[1].commits == 2
 
-    # 1a) In-place mesh coordinate and connectivity mutations are also caught.
-    pb_mesh = plate()
-    right_m = pb_mesh.mesh.node_sets["right"]
-    pb_mesh.bc.remove(list(pb_mesh.bc.list_all())[-1])
-    pb_mesh.bc.add("Dirichlet", right_m, "DispX", 0.5e-2)
-    run_stage(pb_mesh, "demo", t0=0.0, tmax=0.5)
-    pb_mesh.mesh.nodes[0, 0] += 0.1
-    with pytest.raises(RuntimeError, match="configuration changed"):
-        run_stage(pb_mesh, pb_mesh.assembly, t0=0.5)
-    pb_mesh.mesh.nodes[0, 0] -= 0.1
-    pb_mesh.mesh.elements[0, [1, 2]] = pb_mesh.mesh.elements[0, [2, 1]]
-    with pytest.raises(RuntimeError, match="configuration changed"):
-        run_stage(pb_mesh, pb_mesh.assembly, t0=0.5)
 
-    # 1b) Mutating Simcoon integrator or umat behind an active IncrementAssembly is rejected.
-    fd.ModelingSpace("2Dplane")
-    mesh_s = fd.mesh.rectangle_mesh(5, 5, elm_type="tri3")
-    props = np.array([210000.0, 0.3, 0.0, 250.0, 1000.0, 1.0])
-    for attr, value in (
-        ("integrator", "closest_point"),
-        ("umat", lambda *a, **kw: None),
-    ):
-        law = fd.constitutivelaw.Simcoon("EPICP", props, tangent_mode=2)
-        asm = fd.Assembly.create(fd.weakform.StressEquilibrium(law), mesh_s, n_elm_gp=1)
-        pb_s = fd.problem.NonLinear(asm)
-        pb_s.bc.add("Dirichlet", mesh_s.node_sets["left"], "Disp", 0)
-        bc_s = pb_s.bc.add("Dirichlet", mesh_s.node_sets["right"], "DispX", 1e-5)
-        pb_s.set_solver("direct_scipy")
-        pb_s.set_nr_criterion("Force")
-        ref_s = fd.problem.NonLinear(
-            fd.Assembly.create(
-                fd.weakform.StressEquilibrium(
-                    fd.constitutivelaw.Simcoon("EPICP", props, tangent_mode=2)
-                ),
-                mesh_s,
-                n_elm_gp=1,
-            )
-        )
-        ref_s.bc.add("Dirichlet", mesh_s.node_sets["left"], "Disp", 0)
-        ref_s.bc.add("Dirichlet", mesh_s.node_sets["right"], "DispX", 1e-5)
-        ref_s.set_solver("direct_scipy")
-        ref_s.set_nr_criterion("Force")
-        sol_s = solve(ref_s)
-        f_s = ref_s.get_ext_forces().copy()
+@pytest.mark.parametrize("event", ["invalidate", "detach", "reset"])
+def test_stale_resident_cannot_be_reattached_before_first_trial(event):
+    problem = plate()
+    resident = _plate_resident_class()(problem)
+    problem.change_assembly(resident, update=False)
+    if event == "detach":
+        problem.change_assembly(resident.source, update=False)
+    elif event == "reset":
+        problem.reset()
+    else:
+        problem.invalidate_increment_solver()
+    problem.change_assembly(resident, update=False)
+    with pytest.raises(RuntimeError, match="invalidated"):
+        run_stage(problem, resident)
+    assert resident.commits == 0
 
-        class SimResident(IncrementAssembly):
-            def solve_trial(self, pb, limit, tolerance):
-                self.force = pb.t_fact * f_s
-                return pb.t_fact * sol_s, 1
 
-            def internal_force(self):
-                return self.force
+def test_reused_direct_solver_can_validate_its_own_dependencies():
+    problem = plate()
+    Resident = _plate_resident_class()
 
-            def accept(self, pb):
-                return {}
-
-        def sim_factory(problem):
-            from fedoo.core.increment import check_simcoon_material
-
-            check_simcoon_material(problem.assembly.weakform.constitutivelaw)
-            solver = SimResident(problem)
-            problem.change_assembly(solver, update=False)
-            return solver
-
-        monkeypatch.setattr(
-            "fedoo.problem.non_linear._load_solver", lambda *_: sim_factory
-        )
-        run_stage(pb_s, "sim_demo", t0=0.0, tmax=0.5)
-        setattr(law, attr, value)
-        pb_s.bc.remove(bc_s)
-        pb_s.bc.add("Dirichlet", mesh_s.node_sets["right"], "DispX", 2e-5)
-        with pytest.raises(RuntimeError, match="configuration changed"):
-            run_stage(pb_s, "sim_demo", t0=0.5)
-        with pytest.raises(RuntimeError, match="configuration changed"):
-            run_stage(pb_s, pb_s.assembly, t0=0.5)
-
-    # 1c) validate_reuse() is also invoked on direct callable reuse of an active IncrementAssembly.
-    reuse_checks = []
-
-    class ValidatedResident(ResidentCheck):
+    class Solver(Resident):
         def validate_reuse(self, pb):
-            reuse_checks.append(pb.t0)
+            if self.source.weakform.constitutivelaw.E != 1e3:
+                raise RuntimeError("stiffness changed")
 
-    pb_val = plate()
-    right_v = pb_val.mesh.node_sets["right"]
-    pb_val.bc.remove(list(pb_val.bc.list_all())[-1])
-    bc_v = pb_val.bc.add("Dirichlet", right_v, "DispX", 0.5e-2)
-    val_asm = ValidatedResident(pb_val)
-    pb_val.change_assembly(val_asm, update=False)
-    run_stage(pb_val, val_asm, t0=0.0, tmax=0.5)
-    assert reuse_checks == []
-    pb_val.bc.remove(bc_v)
-    pb_val.bc.add("Dirichlet", right_v, "DispX", 1e-2)
-    run_stage(pb_val, val_asm, t0=0.5)
-    assert reuse_checks == [0.5]
-
-    # 2) Intervening host solve or nested option mutation invalidates a cached non-resident solver.
-    seen_opts = []
-
-    def non_resident_factory(problem, *, cfg):
-        seen_opts.append(cfg["dtype"])
-        return Trial(solution)
-
-    monkeypatch.setattr(
-        "fedoo.problem.non_linear._load_solver", lambda *_: non_resident_factory
-    )
-    pb2 = plate()
-    opts = {"cfg": {"dtype": "fp32"}}
-    run_stage(pb2, "demo", t0=0.0, tmax=0.5, increment_solver_options=opts)
-    opts["cfg"]["dtype"] = "fp64"
-    run_stage(pb2, "demo", t0=0.5, increment_solver_options=opts)
-    assert seen_opts == ["fp32", "fp64"]
-
-    # Intervening host stage clears the cached named solver.
-    run_stage(pb2, t0=1.0, tmax=1.5)
-    run_stage(pb2, "demo", t0=1.5, tmax=2.0, increment_solver_options=opts)
-    assert seen_opts == ["fp32", "fp64", "fp64"]
+    solver = Solver(problem)
+    problem.change_assembly(solver, update=False)
+    run_stage(problem, solver, tmax=0.5)
+    solver.source.weakform.constitutivelaw.E *= 2
+    with pytest.raises(RuntimeError, match="stiffness changed"):
+        run_stage(problem, solver, t0=0.5)
+    assert solver.commits == 1
 
 
-def test_resident_pre_first_solve_callback_reattach_wrapper_and_elastoplasticity():
+def test_wrapped_resident_owns_rollback_and_commit():
     import functools
 
     ref = plate()
     solution = solve(ref)
     force = ref.get_ext_forces().copy()
-
     FixedResident = _tracked_resident_class(solution, force)
 
-    # 1) Mutating E after installation but BEFORE the first solve is rejected.
-    pb1 = plate()
-    res1 = FixedResident(pb1)
-    pb1.change_assembly(res1, update=False)
-    res1.source.weakform.constitutivelaw.E *= 2.0
-    with pytest.raises(RuntimeError, match="configuration changed"):
-        run_stage(pb1, res1)
-    assert res1.commits == 0
-
-    # 2) Mutating E or mesh inside a callback during a stage is rejected before next trial.
-    pb2 = plate()
-    res2 = FixedResident(pb2)
-    pb2.change_assembly(res2, update=False)
-
-    def mutate_in_callback(pb):
-        if pb.time > 0.0:
-            res2.source.weakform.constitutivelaw.E *= 2.0
-
-    with pytest.raises(RuntimeError, match="configuration changed"):
-        run_stage(
-            pb2, res2, callback=mutate_in_callback, exec_callback_at_each_iter=True
-        )
-    assert res2.commits == 1
-
-    # 3) Detaching, mutating, and reattaching an old IncrementAssembly is rejected.
-    pb3 = plate()
-    orig3 = pb3.assembly
-    res3 = FixedResident(pb3)
-    pb3.change_assembly(res3, update=False)
-    pb3.change_assembly(orig3, update=False)
-    orig3.weakform.constitutivelaw.E *= 2.0
-    pb3.change_assembly(res3, update=False)
-    with pytest.raises(RuntimeError, match="configuration changed"):
-        run_stage(pb3, res3)
-
-    # 4) Wrapping an active IncrementAssembly (e.g. functools.partial) still
-    # enforces commit() and rollback() on the resident assembly independently.
     class RejectOnceResident(FixedResident):
         def __init__(self, pb):
             super().__init__(pb)
@@ -813,25 +683,6 @@ def test_resident_pre_first_solve_callback_reattach_wrapper_and_elastoplasticity
     assert res4.commits >= 2
     assert not res4.pending
     np.testing.assert_allclose(pb4.get_ext_forces(), force, atol=1e-12)
-
-    # 5) ElastoPlasticity hardening mutation is detected in the model fingerprint.
-    fd.ModelingSpace("2Dplane")
-    mesh_ep = fd.mesh.rectangle_mesh(3, 3, elm_type="tri3")
-    ep = fd.constitutivelaw.ElastoPlasticity(1e3, 0.3, 10.0)
-    ep.set_hardening_function("power", h=100.0, beta=1.0)
-    pb_ep = fd.problem.NonLinear(
-        fd.Assembly.create(fd.weakform.StressEquilibrium(ep), mesh_ep, n_elm_gp=1)
-    )
-    pb_ep.bc.add("Dirichlet", mesh_ep.node_sets["left"], "Disp", 0.0)
-    pb_ep.bc.add("Dirichlet", mesh_ep.node_sets["right"], "DispX", 1e-2)
-    pb_ep.set_nr_criterion("Force")
-    res_ep = FixedResident(pb_ep)
-    pb_ep.change_assembly(res_ep, update=False)
-    fp_before = pb_ep._model_fingerprint()
-    ep.set_hardening_function("power", h=1000.0, beta=1.0)
-    assert pb_ep._model_fingerprint() != fp_before
-    with pytest.raises(RuntimeError, match="configuration changed"):
-        run_stage(pb_ep, res_ep)
 
 
 def test_tiny_prescribed_displacement_cannot_be_bypassed_by_zeros():
@@ -999,7 +850,7 @@ def test_named_partial_factory_runs_validate_reuse_and_blocks_post_reset_reattac
     run_stage(pb_r, res_r, t0=0.0, tmax=0.5)
     pb_r.reset()
     pb_r.change_assembly(res_r, update=False)
-    with pytest.raises(RuntimeError, match="after problem.reset"):
+    with pytest.raises(RuntimeError, match="invalidated"):
         run_stage(pb_r, res_r, t0=0.0, tmax=0.5)
 
 
@@ -1057,43 +908,6 @@ def test_total_lagrangian_simcoon_models_initialize_cleanly():
             np.testing.assert_allclose(pb_tl.get_dof_solution(), sol_tl, atol=1e-12)
 
 
-def test_mutable_bound_method_and_closure_hardening_detected():
-    TrackedResident = _plate_resident_class()
-
-    # Bound method capturing BOTH an outer closure variable AND mutable self.modulus.
-    def make_hardening_class(scale):
-        class ClosureBoundHardening:
-            def __init__(self, modulus):
-                self.modulus = modulus
-
-            def value(self, p):
-                return scale * self.modulus * np.asarray(p)
-
-            def deriv(self, p):
-                return np.full_like(np.asarray(p, dtype=float), scale * self.modulus)
-
-        return ClosureBoundHardening
-
-    fd.ModelingSpace("2Dplane")
-    mesh_bm = fd.mesh.rectangle_mesh(3, 3, elm_type="tri3")
-    ep_bm = fd.constitutivelaw.ElastoPlasticity(1e3, 0.3, 10.0)
-    hard = make_hardening_class(1.0)(100.0)
-    ep_bm.set_hardening_function(
-        "user", hardening_function=hard.value, hardening_function_derivative=hard.deriv
-    )
-    pb_bm = fd.problem.NonLinear(
-        fd.Assembly.create(fd.weakform.StressEquilibrium(ep_bm), mesh_bm, n_elm_gp=1)
-    )
-    pb_bm.bc.add("Dirichlet", mesh_bm.node_sets["left"], "Disp", 0.0)
-    pb_bm.bc.add("Dirichlet", mesh_bm.node_sets["right"], "DispX", 1e-2)
-    pb_bm.set_nr_criterion("Force")
-    res_bm = TrackedResident(pb_bm)
-    pb_bm.change_assembly(res_bm, update=False)
-    hard.modulus = 1000.0
-    with pytest.raises(RuntimeError, match="opaque|cannot be verified"):
-        run_stage(pb_bm, res_bm)
-
-
 def test_overflowing_displacement_increment_is_rejected():
     class HugeSwingResident(IncrementAssembly):
         def __init__(self, pb):
@@ -1123,7 +937,7 @@ def test_overflowing_displacement_increment_is_rejected():
         run_stage(pb, res)
 
 
-def test_host_only_solve_and_fingerprint_handle_structured_and_longdouble_scalars():
+def test_host_only_solve_handles_structured_and_longdouble_scalars():
     pb_host = plate()
     struct_dt = np.dtype([("tag", "i4"), ("vec", "f8", 2), ("ld", np.longdouble)])
     law = pb_host.assembly.weakform.constitutivelaw
@@ -1131,10 +945,7 @@ def test_host_only_solve_and_fingerprint_handle_structured_and_longdouble_scalar
     law.extra_c = np.clongdouble(1.0 + 2.0j)
     law.meta = np.array((1, [2.0, 3.0], np.longdouble(4.5)), dtype=struct_dt)[()]
     run_stage(pb_host)
-    fp1 = pb_host._model_fingerprint()
-    law.E = np.longdouble(2e3)
-    fp2 = pb_host._model_fingerprint()
-    assert isinstance(fp1, tuple) and fp1 != fp2
+    assert pb_host.time == 1.0
 
 
 def test_initial_statev_after_resident_install_is_rejected():
@@ -1173,74 +984,6 @@ def test_initial_statev_after_resident_install_is_rejected():
         run_stage(pb2, res2)
 
 
-def test_mutable_function_defaults_and_private_slots_detected():
-    TrackedResident = _plate_resident_class()
-
-    # 1) Mutable positional default argument on hardening function.
-    state = [100.0]
-
-    def harden_def(p, h=state):
-        return h[0] * np.asarray(p)
-
-    def dharden_def(p, *, h=state):
-        return np.full_like(np.asarray(p, dtype=float), h[0])
-
-    fd.ModelingSpace("2Dplane")
-    mesh1 = fd.mesh.rectangle_mesh(3, 3, elm_type="tri3")
-    ep1 = fd.constitutivelaw.ElastoPlasticity(1e3, 0.3, 10.0)
-    ep1.set_hardening_function(
-        "user", hardening_function=harden_def, hardening_function_derivative=dharden_def
-    )
-    pb1 = fd.problem.NonLinear(
-        fd.Assembly.create(fd.weakform.StressEquilibrium(ep1), mesh1, n_elm_gp=1)
-    )
-    pb1.bc.add("Dirichlet", mesh1.node_sets["left"], "Disp", 0.0)
-    pb1.bc.add("Dirichlet", mesh1.node_sets["right"], "DispX", 1e-2)
-    pb1.set_nr_criterion("Force")
-    res1 = TrackedResident(pb1)
-    pb1.change_assembly(res1, update=False)
-    state[0] = 1000.0
-    with pytest.raises(RuntimeError, match="opaque|cannot be verified"):
-        run_stage(pb1, res1)
-
-    # 2) Name-mangled private __slots__ on bound-method hardening object without
-    # configuration_fingerprint() is rejected as opaque.
-    class PrivateSlottedHardening:
-        __slots__ = ("__modulus",)
-
-        def __init__(self, modulus):
-            self.__modulus = modulus
-
-        def set_modulus(self, modulus):
-            self.__modulus = modulus
-
-        def value(self, p):
-            return self.__modulus * np.asarray(p)
-
-        def deriv(self, p):
-            return np.full_like(np.asarray(p, dtype=float), self.__modulus)
-
-    mesh2 = fd.mesh.rectangle_mesh(3, 3, elm_type="tri3")
-    ep2 = fd.constitutivelaw.ElastoPlasticity(1e3, 0.3, 10.0)
-    slotted = PrivateSlottedHardening(100.0)
-    ep2.set_hardening_function(
-        "user",
-        hardening_function=slotted.value,
-        hardening_function_derivative=slotted.deriv,
-    )
-    pb2 = fd.problem.NonLinear(
-        fd.Assembly.create(fd.weakform.StressEquilibrium(ep2), mesh2, n_elm_gp=1)
-    )
-    pb2.bc.add("Dirichlet", mesh2.node_sets["left"], "Disp", 0.0)
-    pb2.bc.add("Dirichlet", mesh2.node_sets["right"], "DispX", 1e-2)
-    pb2.set_nr_criterion("Force")
-    res2 = TrackedResident(pb2)
-    pb2.change_assembly(res2, update=False)
-    slotted.set_modulus(1000.0)
-    with pytest.raises(RuntimeError, match="opaque|cannot be verified"):
-        run_stage(pb2, res2)
-
-
 def test_masked_trial_internal_forces_and_displacement_are_rejected():
     ref = plate()
     solution = solve(ref)
@@ -1274,203 +1017,6 @@ def test_masked_trial_internal_forces_and_displacement_are_rejected():
     masked_u = np.ma.MaskedArray(solution.copy(), mask=np.zeros(pb2.n_dof, dtype=bool))
     with pytest.raises(ValueError, match="masked"):
         run_stage(pb2, lambda p, m, t: (masked_u, 1), dt=1.0)
-
-
-_GLOBAL_HARDENING_MODULUS = 100.0
-
-
-def _global_hardening(p):
-    return _GLOBAL_HARDENING_MODULUS * np.asarray(p)
-
-
-def _global_dhardening(p):
-    return np.full_like(np.asarray(p, dtype=float), _GLOBAL_HARDENING_MODULUS)
-
-
-def test_slotted_constitutive_law_and_module_global_hardening_detected():
-    global _GLOBAL_HARDENING_MODULUS
-
-    TrackedResident = _plate_resident_class()
-
-    # 1) Slotted ConstitutiveLaw subclass catches slot and class-attribute mutations.
-    class SlottedElastic(fd.constitutivelaw.ElasticIsotrop):
-        __slots__ = ("_slotted_E",)
-        SCALE = 1.0
-
-        def __init__(self, E, nu):
-            super().__init__(E, nu)
-            self._slotted_E = E
-
-        def configuration_fingerprint(self):
-            return self.E, self.nu, self._slotted_E, self.SCALE
-
-    fd.ModelingSpace("2Dplane")
-    mesh_s = fd.mesh.rectangle_mesh(5, 5, elm_type="tri3")
-    law_s = SlottedElastic(1e3, 0.3)
-    pb_s = fd.problem.NonLinear(
-        fd.Assembly.create(fd.weakform.StressEquilibrium(law_s), mesh_s, n_elm_gp=1)
-    )
-    pb_s.bc.add("Dirichlet", mesh_s.node_sets["left"], "Disp", 0.0)
-    pb_s.bc.add("Dirichlet", mesh_s.node_sets["right"], "DispX", 1e-2)
-    pb_s.set_nr_criterion("Force")
-    res_s = TrackedResident(pb_s)
-    pb_s.change_assembly(res_s, update=False)
-    law_s._slotted_E = 2e3
-    with pytest.raises(RuntimeError, match="configuration changed"):
-        run_stage(pb_s, res_s)
-    law_s._slotted_E = 1e3
-    SlottedElastic.SCALE = 2.0
-    try:
-        with pytest.raises(RuntimeError, match="configuration changed"):
-            run_stage(pb_s, res_s)
-    finally:
-        SlottedElastic.SCALE = 1.0
-
-    # 2) Hardening function reading a mutable module-level global without
-    # configuration_fingerprint() is rejected as opaque.
-    _GLOBAL_HARDENING_MODULUS = 100.0
-    try:
-        mesh_g = fd.mesh.rectangle_mesh(3, 3, elm_type="tri3")
-        ep_g = fd.constitutivelaw.ElastoPlasticity(1e3, 0.3, 10.0)
-        ep_g.set_hardening_function(
-            "user",
-            hardening_function=_global_hardening,
-            hardening_function_derivative=_global_dhardening,
-        )
-        pb_g = fd.problem.NonLinear(
-            fd.Assembly.create(fd.weakform.StressEquilibrium(ep_g), mesh_g, n_elm_gp=1)
-        )
-        pb_g.bc.add("Dirichlet", mesh_g.node_sets["left"], "Disp", 0.0)
-        pb_g.bc.add("Dirichlet", mesh_g.node_sets["right"], "DispX", 1e-2)
-        pb_g.set_nr_criterion("Force")
-        res_g = TrackedResident(pb_g)
-        pb_g.change_assembly(res_g, update=False)
-        _GLOBAL_HARDENING_MODULUS = 1000.0
-        with pytest.raises(RuntimeError, match="opaque|cannot be verified"):
-            run_stage(pb_g, res_g)
-    finally:
-        _GLOBAL_HARDENING_MODULUS = 100.0
-
-
-def test_opaque_module_hardening_rejected_and_configuration_fingerprint_opt_in(
-    monkeypatch,
-):
-    import types
-
-    cfg = types.ModuleType("cfg_hardening_test")
-    cfg.H = 100.0
-
-    def mod_harden(p):
-        return cfg.H * np.asarray(p)
-
-    def mod_dharden(p):
-        return np.full_like(np.asarray(p, dtype=float), cfg.H)
-
-    fd.ModelingSpace("2Dplane")
-    mesh = fd.mesh.rectangle_mesh(3, 3, elm_type="tri3")
-    ep_ref = fd.constitutivelaw.ElastoPlasticity(1e3, 0.3, 10.0)
-    ep_ref.set_hardening_function(
-        "user", hardening_function=mod_harden, hardening_function_derivative=mod_dharden
-    )
-    pb_ref = fd.problem.NonLinear(
-        fd.Assembly.create(fd.weakform.StressEquilibrium(ep_ref), mesh, n_elm_gp=1)
-    )
-    pb_ref.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
-    pb_ref.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 1e-2)
-    pb_ref.set_nr_criterion("Force")
-    run_stage(pb_ref, t0=0.0, tmax=0.5)
-    sol = pb_ref.get_dof_solution().copy()
-    force = pb_ref.get_ext_forces().copy()
-
-    class ReplayResident(IncrementAssembly):
-        def solve_trial(self, pb, limit, tolerance):
-            self.force = force
-            return sol, 1
-
-        def internal_force(self):
-            return self.force
-
-        def accept(self, pb):
-            return {}
-
-    # 1) Without configuration_fingerprint(), reading cfg.H is rejected on resident reuse.
-    ep_opaque = fd.constitutivelaw.ElastoPlasticity(1e3, 0.3, 10.0)
-    ep_opaque.set_hardening_function(
-        "user", hardening_function=mod_harden, hardening_function_derivative=mod_dharden
-    )
-    pb_opaque = fd.problem.NonLinear(
-        fd.Assembly.create(fd.weakform.StressEquilibrium(ep_opaque), mesh, n_elm_gp=1)
-    )
-    pb_opaque.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
-    pb_opaque.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 1e-2)
-    pb_opaque.set_nr_criterion("Force")
-    res_opaque = ReplayResident(pb_opaque)
-    pb_opaque.change_assembly(res_opaque, update=False)
-    with pytest.raises(RuntimeError, match="opaque|cannot be verified"):
-        run_stage(pb_opaque, res_opaque, t0=0.0, tmax=0.5)
-
-    # 2) Named non-resident solver is NOT silently cached across stages when an
-    # opaque dependency is present (factory is re-invoked on stage 2).
-    run_stage(pb_ref, t0=0.5)
-    sol2 = pb_ref.get_dof_solution().copy()
-    factory_calls = []
-
-    def opaque_factory(problem, **options):
-        factory_calls.append(len(factory_calls))
-        target = sol if len(factory_calls) == 1 else sol2
-        return lambda p, m, t, _u=target: (_u, 1)
-
-    monkeypatch.setattr(
-        "fedoo.problem.non_linear._load_solver", lambda group, name: opaque_factory
-    )
-    ep_named = fd.constitutivelaw.ElastoPlasticity(1e3, 0.3, 10.0)
-    ep_named.set_hardening_function(
-        "user", hardening_function=mod_harden, hardening_function_derivative=mod_dharden
-    )
-    pb_named = fd.problem.NonLinear(
-        fd.Assembly.create(fd.weakform.StressEquilibrium(ep_named), mesh, n_elm_gp=1)
-    )
-    pb_named.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
-    pb_named.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 1e-2)
-    pb_named.set_nr_criterion("Force")
-    run_stage(pb_named, "opaque_test", t0=0.0, tmax=0.5)
-    run_stage(pb_named, "opaque_test", t0=0.5)
-    assert len(factory_calls) == 2
-
-    # 3) With explicit configuration_fingerprint(), unchanged reuse works and
-    # mutating cfg.H between stages is detected and rejected.
-    class FingerprintedHardening:
-        def __init__(self, module):
-            self._mod = module
-
-        def configuration_fingerprint(self):
-            return (float(self._mod.H),)
-
-        def value(self, p):
-            return self._mod.H * np.asarray(p)
-
-        def deriv(self, p):
-            return np.full_like(np.asarray(p, dtype=float), self._mod.H)
-
-    ep_fp = fd.constitutivelaw.ElastoPlasticity(1e3, 0.3, 10.0)
-    fp_hard = FingerprintedHardening(cfg)
-    ep_fp.set_hardening_function(
-        "user",
-        hardening_function=fp_hard.value,
-        hardening_function_derivative=fp_hard.deriv,
-    )
-    pb_fp = fd.problem.NonLinear(
-        fd.Assembly.create(fd.weakform.StressEquilibrium(ep_fp), mesh, n_elm_gp=1)
-    )
-    pb_fp.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
-    pb_fp.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 1e-2)
-    pb_fp.set_nr_criterion("Force")
-    res_fp = ReplayResident(pb_fp)
-    pb_fp.change_assembly(res_fp, update=False)
-    run_stage(pb_fp, res_fp, t0=0.0, tmax=0.5)
-    cfg.H = 1000.0
-    with pytest.raises(RuntimeError, match="configuration changed"):
-        run_stage(pb_fp, res_fp, t0=0.5)
 
 
 def test_external_solver_rejects_invalid_norm_type():
@@ -1569,16 +1115,17 @@ def test_native_simcoon_and_modular_pass_resident_install_and_reuse():
     for law in laws:
         _check_stages(_replay_problem(mesh, law, stages), stages)
 
-    # Mutating a modular material's elasticity configuration between stages is detected.
+    # Announce in-place changes to a modular material before editing it.
     mod_law = fd.constitutivelaw.Simcoon.from_modular(
         simcoon.modular.elastic_model(210000.0, 0.3)
     )
     pb_mod = _replay_problem(mesh, mod_law, stages)
     run_stage(pb_mod, pb_mod.assembly, t0=0.0, tmax=0.5)
+    pb_mod.invalidate_increment_solver()
     mod_law.modular_material._elasticity = simcoon.modular.IsotropicElasticity(
         420000.0, 0.3
     )
-    with pytest.raises(RuntimeError, match="configuration changed"):
+    with pytest.raises(RuntimeError, match="invalidated"):
         run_stage(pb_mod, pb_mod.assembly, t0=0.5)
 
 
@@ -1625,183 +1172,17 @@ def test_simcoon_metadata_providers_pass_resident_install_and_reuse():
         ):
             _check_stages(_replay_problem(mesh, law, stages), stages)
 
-    # Provider that does not declare ELISO or MODUL in standard_umats is rejected as opaque.
+    # A provider still has to support a law before substituting a device kernel.
+    from fedoo.core.increment import check_simcoon_material
+
     for law_bad in (
         fd.constitutivelaw.Simcoon("ELISO", props, umat=wrong_law_provider),
         fd.constitutivelaw.Simcoon.from_modular(
             simcoon.modular.elastic_model(210000.0, 0.3), umat=wrong_law_provider
         ),
     ):
-        pb_bad = _replay_problem(mesh, law_bad, stages)
-        with pytest.raises(RuntimeError, match="opaque|cannot be verified"):
-            run_stage(pb_bad, pb_bad.assembly, t0=0.0, tmax=0.5)
-
-
-def test_class_level_callable_and_callable_dict_subclass_are_rejected(monkeypatch):
-    ref = plate()
-    exact = solve(ref)
-    force = ref.get_ext_forces().copy()
-    TrackedResident = _tracked_resident_class(exact, force)
-
-    # 1) Mutable callable stored as a constitutive-law class attribute is opaque.
-    class MutableScale:
-        def __init__(self, scale):
-            self.scale = scale
-
-        def __call__(self):
-            return self.scale
-
-    class ClassCallableElastic(fd.constitutivelaw.ElasticIsotrop):
-        scale_fn = MutableScale(1.0)
-
-    fd.ModelingSpace("2Dplane")
-    mesh = fd.mesh.rectangle_mesh(5, 5, elm_type="tri3")
-    pb_cls = fd.problem.NonLinear(
-        fd.Assembly.create(
-            fd.weakform.StressEquilibrium(ClassCallableElastic(1e3, 0.3)),
-            mesh,
-            n_elm_gp=1,
-        )
-    )
-    pb_cls.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
-    pb_cls.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 1e-2)
-    pb_cls.set_nr_criterion("Force")
-    res_cls = TrackedResident(pb_cls)
-    pb_cls.change_assembly(res_cls, update=False)
-    ClassCallableElastic.scale_fn.scale = 10.0
-    with pytest.raises(RuntimeError, match="opaque|cannot be verified"):
-        run_stage(pb_cls, res_cls)
-
-    # Named non-resident factory is also NOT cached when class-level callable is present.
-    calls = []
-
-    def named_factory(problem, **options):
-        calls.append(len(calls))
-        return lambda p, m, t: (p.t_fact * exact, 1)
-
-    monkeypatch.setattr(
-        "fedoo.problem.non_linear._load_solver", lambda group, name: named_factory
-    )
-    pb_named = fd.problem.NonLinear(
-        fd.Assembly.create(
-            fd.weakform.StressEquilibrium(ClassCallableElastic(1e3, 0.3)),
-            mesh,
-            n_elm_gp=1,
-        )
-    )
-    pb_named.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
-    pb_named.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 1e-2)
-    pb_named.set_nr_criterion("Force")
-    run_stage(pb_named, "cls_test", t0=0.0, tmax=0.5)
-    run_stage(pb_named, "cls_test", t0=0.5)
-    assert len(calls) == 2
-
-    # 2) Callable dict subclass used as hardening function is rejected as opaque.
-    class CallableDictHardening(dict):
-        def __init__(self, modulus):
-            super().__init__()
-            self.modulus = modulus
-
-        def __call__(self, p):
-            return self.modulus * np.asarray(p)
-
-    class CallableDictDeriv(dict):
-        def __init__(self, modulus):
-            super().__init__()
-            self.modulus = modulus
-
-        def __call__(self, p):
-            return np.full_like(np.asarray(p, dtype=float), self.modulus)
-
-    ep_dict = fd.constitutivelaw.ElastoPlasticity(1e3, 0.3, 10.0)
-    h_dict = CallableDictHardening(100.0)
-    dh_dict = CallableDictDeriv(100.0)
-    ep_dict.set_hardening_function(
-        "user", hardening_function=h_dict, hardening_function_derivative=dh_dict
-    )
-    pb_dict = fd.problem.NonLinear(
-        fd.Assembly.create(fd.weakform.StressEquilibrium(ep_dict), mesh, n_elm_gp=1)
-    )
-    pb_dict.bc.add("Dirichlet", mesh.node_sets["left"], "Disp", 0.0)
-    pb_dict.bc.add("Dirichlet", mesh.node_sets["right"], "DispX", 1e-2)
-    pb_dict.set_nr_criterion("Force")
-    res_dict = TrackedResident(pb_dict)
-    pb_dict.change_assembly(res_dict, update=False)
-    h_dict.modulus = 1000.0
-    dh_dict.modulus = 1000.0
-    with pytest.raises(RuntimeError, match="opaque|cannot be verified"):
-        run_stage(pb_dict, res_dict)
-
-    # 3) Callable dict subclass passed in increment_solver_options is NOT cached
-    # unless it provides configuration_fingerprint().
-    seen_settings = []
-
-    def opt_factory(problem, **options):
-        cfg = options["cfg"]
-        seen_settings.append(cfg.modulus)
-        return lambda p, m, t: (p.t_fact * exact, 1)
-
-    monkeypatch.setattr(
-        "fedoo.problem.non_linear._load_solver", lambda group, name: opt_factory
-    )
-    pb_opt = plate()
-    run_stage(
-        pb_opt,
-        "opt_test",
-        t0=0.0,
-        tmax=0.5,
-        increment_solver_options={"cfg": CallableDictHardening(1)},
-    )
-    run_stage(
-        pb_opt,
-        "opt_test",
-        t0=0.5,
-        increment_solver_options={"cfg": CallableDictHardening(2)},
-    )
-    assert seen_settings == [1, 2]
-
-    # With configuration_fingerprint(), equal configs reuse the cache and distinct ones miss.
-    class FingerprintedDictOption(dict):
-        def __init__(self, setting):
-            super().__init__()
-            self.setting = setting
-
-        def configuration_fingerprint(self):
-            return (self.setting,)
-
-    fp_settings = []
-
-    def fp_opt_factory(problem, **options):
-        fp_settings.append(options["cfg"].setting)
-        return lambda p, m, t: (p.t_fact * exact, 1)
-
-    monkeypatch.setattr(
-        "fedoo.problem.non_linear._load_solver", lambda group, name: fp_opt_factory
-    )
-    pb_opt_fp = plate()
-    run_stage(
-        pb_opt_fp,
-        "opt_fp_test",
-        t0=0.0,
-        dt=0.25,
-        tmax=0.25,
-        increment_solver_options={"cfg": FingerprintedDictOption(1)},
-    )
-    run_stage(
-        pb_opt_fp,
-        "opt_fp_test",
-        t0=0.25,
-        dt=0.25,
-        tmax=0.5,
-        increment_solver_options={"cfg": FingerprintedDictOption(1)},
-    )
-    run_stage(
-        pb_opt_fp,
-        "opt_fp_test",
-        t0=0.5,
-        increment_solver_options={"cfg": FingerprintedDictOption(2)},
-    )
-    assert fp_settings == [1, 2]
+        with pytest.raises(ValueError, match="Custom UMAT"):
+            check_simcoon_material(law_bad)
 
 
 def test_modular_hardening_models_pass_two_stage_resident_solve():
@@ -1851,140 +1232,97 @@ def test_modular_hardening_models_pass_two_stage_resident_solve():
         _check_stages(_replay_problem(mesh, law, stages, 5e-3), stages)
 
 
-def test_cached_named_solver_isolates_and_revalidates_retained_options(monkeypatch):
-    ref = plate()
-    exact = solve(ref)
+def test_named_solver_cache_is_shallow_and_invalidated_on_request(monkeypatch):
+    solution = solve(plate())
+    selected = []
 
-    # 1) Plain nested dict option: mutating the caller's dict after stage 1 must
-    # not corrupt the cached solver when stage 2 passes a fresh equivalent dict.
-    plain_observed = []
-    plain_factory_calls = []
+    class Handle:
+        def __eq__(self, other):
+            raise AssertionError("plugin objects must not be compared")
 
-    def plain_factory(problem, **options):
-        plain_factory_calls.append(len(plain_factory_calls))
-        retained = options["cfg"]
-
-        def solver(p, m, t):
-            plain_observed.append(retained["precision"])
-            return p.t_fact * exact, 1
-
-        return solver
-
-    monkeypatch.setattr(
-        "fedoo.problem.non_linear._load_solver", lambda group, name: plain_factory
-    )
-    pb1 = plate()
-    caller_cfg = {"precision": "fp64"}
-    run_stage(
-        pb1, "plain_opt", t0=0.0, tmax=0.5, increment_solver_options={"cfg": caller_cfg}
-    )
-    caller_cfg["precision"] = "fp32"
-    run_stage(
-        pb1,
-        "plain_opt",
-        t0=0.5,
-        increment_solver_options={"cfg": {"precision": "fp64"}},
-    )
-    assert len(plain_factory_calls) == 1
-    assert plain_observed == ["fp64", "fp64"]
-
-    # 2) Fingerprinted custom dict subclass: mutating the retained object after
-    # stage 1 invalidates the cache so a fresh fp64 request rebuilds cleanly.
-    class FingerprintedConfig(dict):
-        def __init__(self, precision):
-            super().__init__()
-            self.precision = precision
-
-        def configuration_fingerprint(self):
-            return (self.precision,)
-
-    fp_observed = []
-    fp_factory_calls = []
-
-    def fp_factory(problem, **options):
-        fp_factory_calls.append(len(fp_factory_calls))
-        retained = options["cfg"]
-
-        def solver(p, m, t):
-            fp_observed.append(retained.precision)
-            return p.t_fact * exact, 1
-
-        return solver
-
-    monkeypatch.setattr(
-        "fedoo.problem.non_linear._load_solver", lambda group, name: fp_factory
-    )
-    pb2 = plate()
-    opt1 = FingerprintedConfig("fp64")
-    run_stage(pb2, "fp_opt", t0=0.0, tmax=0.5, increment_solver_options={"cfg": opt1})
-    opt1.precision = "fp32"
-    run_stage(
-        pb2,
-        "fp_opt",
-        t0=0.5,
-        increment_solver_options={"cfg": FingerprintedConfig("fp64")},
-    )
-    assert len(fp_factory_calls) == 2
-    assert fp_observed == ["fp64", "fp64"]
-
-
-@pytest.mark.parametrize("between_stages", [False, True])
-@pytest.mark.parametrize("preinstalled", [False, True])
-def test_wrapped_resident_rechecks_retained_options(
-    monkeypatch, between_stages, preinstalled
-):
-    import functools
-
-    class Config:
-        precision = "fp64"
-
-        def configuration_fingerprint(self):
-            return self.precision
-
-    ref = plate()
-    solution = solve(ref)
-    Resident = _tracked_resident_class(solution, ref.get_ext_forces().copy())
-
-    def factory(problem, cfg):
-        if not preinstalled:
-            problem.change_assembly(Resident(problem), update=False)
-        resident = problem.assembly
-        resident.cfg = cfg
-        return functools.partial(resident)
+    def factory(problem, *, device, handle, flag):
+        selected.append((handle, flag))
+        return Trial(solution)
 
     monkeypatch.setattr("fedoo.problem.non_linear._load_solver", lambda *_: factory)
-    pb = plate()
-    if preinstalled:
-        pb.change_assembly(Resident(pb), update=False)
-    options = dict(
-        increment_solver="wrapped", increment_solver_options={"cfg": Config()}
-    )
-    step = dict(dt=0.5, update_dt=False, print_info=0)
+    problem = plate()
+    options = dict(device="cpu", handle=Handle(), flag=True)
 
-    def mutate(problem):
-        problem.assembly.cfg.precision = "fp32"
+    def stage(i):
+        run_stage(
+            problem,
+            "demo",
+            t0=i / 2,
+            tmax=(i + 1) / 2,
+            increment_solver_options=options,
+        )
 
-    if between_stages:
-        pb.nlsolve(t0=0.0, tmax=0.5, **step, **options)
-        mutate(pb)
-        options = dict(increment_solver=pb.assembly, t0=0.5)
+    stage(0)
+    stage(1)
+    assert len(selected) == 1
+    options["flag"] = 1  # True == 1, but the factory can distinguish them.
+    stage(2)
+    options["handle"] = Handle()
+    stage(3)
+    assert len(selected) == 3
+    problem.invalidate_increment_solver()
+    options["handle"].precision = "double"
+    stage(4)
+    assert len(selected) == 4
+    run_stage(problem, t0=2.5, tmax=3.0)
+    stage(6)
+    assert len(selected) == 5
+
+
+@pytest.mark.parametrize("resident", [False, True])
+@pytest.mark.parametrize("when", ["trial", "residual"])
+def test_invalidation_rolls_back_before_commit(monkeypatch, resident, when):
+    reference = plate()
+    solution = solve(reference)
+    problem = plate()
+    if resident:
+        Resident = _tracked_resident_class(solution, reference.get_ext_forces().copy())
+        owner = Resident(problem)
+        problem.change_assembly(owner, update=False)
     else:
-        options.update(callback=mutate, exec_callback_at_each_iter=True, t0=0.0)
-    with pytest.raises(RuntimeError, match="options changed"):
-        pb.nlsolve(tmax=1.0, **step, **options)
-    assert pb.assembly.commits == 1
+        owner = Trial(solution)
+
+    def trial(pb, limit, tolerance):
+        result = owner(pb, limit, tolerance)
+        if when == "trial":
+            pb.invalidate_increment_solver()
+        return result
+
+    if when == "residual":
+        compute_error = problem.compute_nr_error
+
+        def invalidate_after_check():
+            error = compute_error()
+            problem.invalidate_increment_solver()
+            return error
+
+        monkeypatch.setattr(problem, "compute_nr_error", invalidate_after_check)
+    if not resident:
+        trial.commit = owner.commit
+        trial.rollback = owner.rollback
+    with pytest.raises(RuntimeError, match="invalidated"):
+        run_stage(problem, trial)
+    assert problem.time == 0 and owner.commits == 0
+    assert (owner.rollbacks if resident else owner.rejections) == 1
+    np.testing.assert_array_equal(problem.get_dof_solution(), 0)
 
 
-def test_unkeyed_material_subclass_needs_explicit_resident_contract():
+def test_user_material_needs_no_introspection_or_fingerprint():
     class Experiment(fd.constitutivelaw.ElasticIsotrop):
-        pass
+        def configuration_fingerprint(self):
+            raise AssertionError("Fedoo must not inspect user law dependencies")
 
-    pb = plate()
-    pb.assembly.weakform.constitutivelaw = Experiment(1e3, 0.3)
-    resident = IncrementAssembly(pb)
-    pb.change_assembly(resident, update=False)
-    with pytest.raises(RuntimeError, match="configuration_fingerprint"):
-        solve(pb, resident)
+    problem = plate()
+    problem.assembly.weakform.constitutivelaw = Experiment(1e3, 0.3)
+    solver = _plate_resident_class()(problem)
+    problem.change_assembly(solver, update=False)
+    run_stage(problem, solver)
+    assert solver.commits == 2
 
 
 def test_mesh_alias_change_between_trials_stops_before_second_commit():
@@ -1997,25 +1335,18 @@ def test_mesh_alias_change_between_trials_stops_before_second_commit():
     pb.change_assembly(resident, update=False)
 
     def mutate(problem):
+        problem.invalidate_increment_solver()
         alias[0, 0] = np.nextafter(alias[0, 0], np.inf)
 
-    with pytest.raises(RuntimeError, match="configuration changed"):
+    with pytest.raises(RuntimeError, match="invalidated"):
         solve(pb, resident, callback=mutate, exec_callback_at_each_iter=True)
     assert resident.commits == 1
     np.testing.assert_allclose(pb.get_dof_solution(), 0.5 * solution, atol=1e-12)
-
-
-def test_cyclic_configuration_is_not_cacheable():
-    from fedoo.problem._configuration import options_key
-
-    values = []
-    values.append(values)
-    assert options_key({"values": values}) is None
 
 
 def test_resident_cannot_be_attached_to_a_different_problem():
     resident = IncrementAssembly(plate())
     other = plate()
     other.change_assembly(resident, update=False)
-    with pytest.raises(RuntimeError, match="out of sync"):
+    with pytest.raises(RuntimeError, match="different problem"):
         run_stage(other, resident)

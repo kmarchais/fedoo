@@ -255,12 +255,10 @@ class IncrementAssembly(AssemblyBase):
         self.mesh = self.source.mesh
         self.committed = np.zeros(problem.n_dof)
         self._clear_trial()
-        self._reset_epoch = problem._reset_epoch
+        self._revision = problem._increment_revision
         self._expected_iter = problem.n_iter
         self._used = False
-        self._retained_options = None
         self._initial_state = self._capture_initial_state()
-        self._model_fingerprint = problem._model_fingerprint(self.source)
 
     def __getattr__(self, name):
         return getattr(self.source, name)
