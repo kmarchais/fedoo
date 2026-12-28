@@ -4,6 +4,7 @@ Should not be used, excepted to create inherited classes.
 """
 
 import sys
+from collections.abc import Callable
 
 
 from fedoo.core.modelingspace import ModelingSpace
@@ -534,13 +535,16 @@ class ProblemBase:
         return self._global_dof.n_dof
 
     def set_solver(
-        self, solver: str = "direct", symmetric: bool = False, **kargs
+        self,
+        solver: str | Callable[..., np.ndarray] = "direct",
+        symmetric: bool = False,
+        **kargs,
     ):  # tol: float = 1e-5, precond: bool = True):
         """Define the solver for the linear system resolution.
 
         Parameters
         ----------
-        solver: str, ufunc
+        solver: str or callable
             Type of solver.
             The possible choice are :
             * 'direct': direct solver. If pypardiso is installed, the
