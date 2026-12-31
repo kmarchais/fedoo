@@ -1273,9 +1273,16 @@ class Simcoon(MechanicalUMAT):
                 "EV": slice(1, 7),
             }  # vi: i*7+7, EVi: slice(i*7+8,i*7+14)
         elif layout == "PRONK":
-            n_prony = self.props[0, 3]
-            # should be the same for all gauss_points. If not, needs several
-            # assemblies
+            counts = self.props[3, :]
+            if (
+                not (counts > 0).all()
+                or not (counts == counts[0]).all()
+                or not float(counts[0]).is_integer()
+            ):
+                raise ValueError(
+                    "PRONK requires one positive integer branch count across all points"
+                )
+            n_prony = int(counts[0])
             self.n_statev = 7 + 7 * n_prony
             self.props_label = {
                 "E0": 0,
