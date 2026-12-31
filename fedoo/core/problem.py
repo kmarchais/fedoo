@@ -409,7 +409,11 @@ class Problem(ProblemBase):
     def set_A(self, A):
         self.__A = A
         self.invalidate_factorization()
-        self._reduced_cache = None  # keyed on A: never outlive it
+
+    def invalidate_factorization(self):
+        """Discard the reduced matrix and solver state after in-place edits."""
+        self._reduced_cache = None
+        super().invalidate_factorization()
 
     def _set_A_from_assembly(self, A):
         """Internal: install the assembly's matrix without invalidating
@@ -422,9 +426,7 @@ class Problem(ProblemBase):
         """
         if A is self.__A:
             return
-        self.__A = A
-        self.invalidate_factorization()
-        self._reduced_cache = None
+        self.set_A(A)
 
     def get_A(self):
         return self.__A

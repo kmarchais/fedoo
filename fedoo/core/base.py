@@ -5,6 +5,7 @@ Should not be used, excepted to create inherited classes.
 
 import sys
 from collections.abc import Callable
+from functools import lru_cache
 
 
 from fedoo.core.modelingspace import ModelingSpace
@@ -406,8 +407,9 @@ class ConstitutiveLaw:
 from fedoo.core.boundary_conditions import ListBC
 
 
+@lru_cache(maxsize=32)
 def _load_solver(group, name):
-    """Resolve one installed provider without importing unrelated plugins."""
+    """Cache successful provider lookups, never problem-specific solver instances."""
     from importlib.metadata import entry_points
 
     matches = entry_points(group=group, name=name)
@@ -640,6 +642,7 @@ class ProblemBase:
 
         return_info = False
         precond = False
+        external = not isinstance(solver, str)
         if isinstance(solver, str):
             solver = solver.lower()
             if solver == "direct":
@@ -699,6 +702,7 @@ class ProblemBase:
             elif solver == "direct_scipy":
                 solver_func = sparse.linalg.spsolve
             else:
+                external = True
                 solver_func = _load_solver("fedoo.linear_solvers", solver)
         else:  # assume solver is a function
             solver_func = solver
@@ -706,11 +710,12 @@ class ProblemBase:
         if solver_func in (_solver_pardiso, _solver_mumps):
             kargs["symmetric"] = symmetric
 
-        rebuild_factor_context = self._factor_context is not None
+        if self._factor_context is not None:
+            context = _factor_context_for(solver_func, kargs, symmetric, external)
+            self._replace_factor_context(context)
+        self._external_solver = external
         self._solver_symmetric = symmetric
         self.__solver = [solver, solver_func, kargs, return_info, precond]
-        if rebuild_factor_context:
-            self.set_reuse_factorization(True)
 
     def _solve(self, A, B):
         if self._factor_context is not None:
@@ -746,8 +751,11 @@ class ProblemBase:
         stiffness computation by perturbation, multiple load cases on a
         linear problem).
 
-        Requires one of `pypardiso`, `python-mumps` or `petsc4py` to be
-        installed (same backend priority as ``solver="direct"``).
+        For an external callable or entry point, Fedoo calls
+        ``solver.prepare(matrix, **kwargs)`` once per reduced matrix and
+        ``prepared.solve(rhs)`` for each load. If provided, ``prepared.close()``
+        runs on invalidation, solver replacement or disabling reuse.
+        External solvers without ``prepare`` cannot enable reuse.
 
         Parameters
         ----------
@@ -757,18 +765,13 @@ class ProblemBase:
 
         Notes
         -----
-        The factorization is automatically invalidated when :meth:`set_A` is
-        called. The user is responsible for calling
-        :meth:`invalidate_factorization` if anything else modifies the
-        reduced system matrix (e.g. Dirichlet boundary conditions affecting
-        the constraint reduction matrix).
+        Setting a new matrix or applying a changed constraint projection
+        invalidates the cached state. Call :meth:`invalidate_factorization`
+        after editing matrix entries in place.
 
-        Backend is selected automatically (pypardiso > python-mumps > petsc),
-        regardless of the solver previously set with :meth:`set_solver`. The
-        reuse path is direct LU only; if an iterative solver was set with
-        :meth:`set_solver`, it is silently bypassed while reuse is enabled.
-        For pypardiso and python-mumps, the ``symmetric`` choice passed to
-        :meth:`set_solver` is also applied to the reused factorization.
+        Built-in solvers use direct LU with the backend priority of
+        ``solver="direct"`` (pypardiso, python-mumps or petsc4py), even
+        when an iterative solver was selected.
         Disable reuse with ``set_reuse_factorization(False)`` to restore the
         normal solver dispatch.
 
@@ -784,30 +787,29 @@ class ProblemBase:
         """
         context = None
         if reuse:
-            if USE_PYPARDISO:
-                context = _PypardisoFactor(self._solver_symmetric)
-            elif USE_MUMPS:
-                context = _MumpsFactor(self._solver_symmetric)
-            elif USE_PETSC:
-                context = _PetscFactor()
-            else:
-                raise RuntimeError(
-                    "Factorization reuse requires pypardiso, python-mumps, "
-                    "or petsc4py. Install one of them, e.g. "
-                    '"pip install python-mumps".'
-                )
-        if isinstance(self._factor_context, _PypardisoFactor):
+            context = _factor_context_for(
+                self.solver,
+                self.__solver[2],
+                self._solver_symmetric,
+                self._external_solver,
+            )
+        self._replace_factor_context(context)
+
+    def _replace_factor_context(self, context):
+        self._factor_valid = False
+        if isinstance(self._factor_context, (_PypardisoFactor, _PreparedSolver)):
             self._factor_context.close()
         self._factor_context = context
-        self._factor_valid = False
 
     def invalidate_factorization(self):
         """Invalidate any cached factorization.
 
-        Call this after modifying the system matrix when factorization reuse
-        is enabled. :meth:`set_A` calls it automatically.
+        Call this after modifying the system matrix in place, even when
+        reuse is disabled. :meth:`set_A` calls it automatically.
         """
         self._factor_valid = False
+        if isinstance(self._factor_context, _PreparedSolver):
+            self._factor_context.close()
 
     @staticmethod
     def get_all():
@@ -1017,6 +1019,46 @@ def _solver_mumps(A, B, symmetric=False, **kargs):
 
 
 # =============================================================
+def _factor_context_for(solver, kwargs, symmetric, external):
+    if external:
+        prepare = getattr(solver, "prepare", None)
+        if not callable(prepare):
+            raise TypeError("External solver reuse requires prepare(matrix, **kwargs)")
+        return _PreparedSolver(prepare, kwargs)
+    if USE_PYPARDISO:
+        return _PypardisoFactor(symmetric)
+    if USE_MUMPS:
+        return _MumpsFactor(symmetric)
+    if USE_PETSC:
+        return _PetscFactor()
+    raise RuntimeError(
+        "Factorization reuse requires pypardiso, python-mumps, or petsc4py. "
+        'Install one of them, e.g. "pip install python-mumps".'
+    )
+
+
+class _PreparedSolver:
+    def __init__(self, prepare, kwargs):
+        self._prepare = prepare
+        self._kwargs = kwargs
+        self._prepared = None
+
+    def factor(self, matrix):
+        self._prepared = self._prepare(matrix, **self._kwargs)
+        if not callable(getattr(self._prepared, "solve", None)):
+            self.close()
+            raise TypeError("prepare() must return an object with solve(rhs)")
+
+    def solve(self, rhs):
+        return self._prepared.solve(rhs)
+
+    def close(self):
+        prepared, self._prepared = self._prepared, None
+        close = getattr(prepared, "close", None)
+        if close is not None:
+            close()
+
+
 # Factor-reuse adapters used by ProblemBase.set_reuse_factorization
 # All expose a uniform .factor(A) / .solve(B) interface.
 # =============================================================
