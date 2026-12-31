@@ -274,6 +274,69 @@ def test_named_factory_can_decline_before_initialization(monkeypatch):
     np.testing.assert_allclose(solve(plate(), "custom"), solve(plate()))
 
 
+@pytest.mark.parametrize("outcome", ["raise", "invalid", "decline", "hooks"])
+def test_failed_legacy_installation_preserves_cpu_solve(monkeypatch, outcome):
+    expected = solve(plate())
+    pb = plate()
+    original = pb.assembly
+
+    def factory(problem):
+        resident = IncrementAssembly(problem)
+        problem.change_assembly(resident, update=False)
+        if outcome == "raise":
+            raise RuntimeError("factory failed")
+        if outcome == "hooks":
+            return Trial(expected)
+        return None if outcome == "decline" else 42
+
+    monkeypatch.setattr("fedoo.problem.non_linear._load_solver", lambda *_: factory)
+    if outcome == "decline":
+        result = solve(pb, "demo")
+    else:
+        errors = {
+            "raise": (RuntimeError, "factory failed"),
+            "invalid": (TypeError, "callable"),
+            "hooks": (TypeError, "Wrappers"),
+        }
+        error, message = errors[outcome]
+        with pytest.raises(error, match=message):
+            solve(pb, "demo")
+        assert pb.assembly is original and not pb._initialized
+        result = solve(pb)
+    assert pb.assembly is original
+    np.testing.assert_allclose(result, expected)
+
+
+@pytest.mark.parametrize("failure", ["wrong problem", "wrong source", "initialize"])
+def test_unattached_resident_installation_failure(monkeypatch, failure):
+    other = plate()
+    expected = solve(other)
+    pb = plate()
+    original = pb.assembly
+
+    class Resident(IncrementAssembly):
+        def initialize(self, problem):
+            assert problem.assembly is self
+            raise RuntimeError("initialize failed")
+
+    def factory(problem):
+        resident = Resident(other if failure == "wrong problem" else problem)
+        if failure == "wrong source":
+            resident.source = other.assembly
+        return resident
+
+    monkeypatch.setattr("fedoo.problem.non_linear._load_solver", lambda *_: factory)
+    message = {
+        "wrong problem": "different problem",
+        "wrong source": "original assembly",
+        "initialize": "initialize failed",
+    }[failure]
+    with pytest.raises(RuntimeError, match=message):
+        solve(pb, "demo")
+    assert pb.assembly is original and not pb._initialized
+    np.testing.assert_allclose(solve(pb), expected)
+
+
 def test_bad_factory_or_options_fail_before_trial(monkeypatch):
     monkeypatch.setattr(
         "fedoo.problem.non_linear._load_solver", lambda *_: lambda problem: 0
@@ -512,6 +575,54 @@ def test_commit_failure_restores_fields_without_materializing_lazy_loaders():
     np.testing.assert_array_equal(source.sv_start["History"], [0.5])
 
 
+@pytest.mark.parametrize("failure", ["publication", "promotion"])
+def test_history_advances_only_after_field_publication(monkeypatch, failure):
+    reference = plate()
+    solution = solve(reference)
+    Resident = _tracked_resident_class(solution, reference.get_ext_forces().copy())
+    starts = []
+    promotions = []
+
+    class HistoryResident(Resident):
+        history = 0
+
+        def solve_trial(self, pb, limit, tolerance):
+            starts.append(self.history)
+            return super().solve_trial(pb, limit, tolerance)
+
+        def accept(self, pb):
+            self.trial = self.history + 1
+            if self.trial == 2 and failure == "publication":
+
+                def fail_update(fields):
+                    assert self.source.sv["History"] == 2
+                    raise RuntimeError("publication failed")
+
+                monkeypatch.setattr(self.source.sv_start, "update", fail_update)
+            return {"History": self.trial}
+
+        def finalize_accept(self, pb):
+            assert self.source.sv["History"] == self.trial
+            assert self.source.sv_start["History"] == self.trial
+            promotions.append(self.trial)
+            if self.trial == 2 and failure == "promotion":
+                raise RuntimeError("promotion failed")
+            self.history = self.trial
+
+    pb = plate()
+    resident = HistoryResident(pb)
+    pb.change_assembly(resident, update=False)
+    with pytest.raises(RuntimeError, match=f"{failure} failed"):
+        solve(pb, resident)
+
+    assert promotions == ([1] if failure == "publication" else [1, 2])
+    assert resident.rollbacks == 1 and not resident.pending
+    assert resident.source.sv["History"] == resident.source.sv_start["History"] == 1
+    np.testing.assert_allclose(pb.get_dof_solution(), 0.5 * solution, atol=1e-12)
+    resident(pb, 10, 1e-8)
+    assert starts == [0, 1, 1]
+
+
 def test_check_simcoon_material_enforces_integration_options():
     from fedoo.core.increment import UnsupportedModelError, check_simcoon_material
 
@@ -557,7 +668,6 @@ def test_named_resident_solver_reuses_across_stages_and_blocks_broken_fallback(
     def factory(problem, *, fallback="raise"):
         assert fallback == "raise"
         solver = StageAssembly(problem)
-        problem.change_assembly(solver, update=False)
         created.append(solver)
         return solver
 
@@ -1291,3 +1401,19 @@ def test_resident_cannot_be_attached_to_a_different_problem():
     other.change_assembly(resident, update=False)
     with pytest.raises(RuntimeError, match="different problem"):
         run_stage(other, resident)
+
+
+def test_direct_trial_validates_before_reentering_a_stage():
+    reference = plate()
+    trial = Trial(solve(reference))
+    problem = plate()
+    run_stage(problem, trial)
+
+    def stale(pb):
+        assert pb is problem
+        raise RuntimeError("stale trial")
+
+    trial.validate_reuse = stale
+    with pytest.raises(RuntimeError, match="stale trial"):
+        run_stage(problem, trial, t0=1.0, tmax=2.0)
+    assert trial.commits == 2

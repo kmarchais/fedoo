@@ -1617,8 +1617,7 @@ class NonLinear(Problem):
                 "Increment solver invalidated. Reset the problem before reusing resident history"
             )
 
-    def _resident_assembly(self):
-        resident = self.__assembly
+    def _resident_assembly(self, resident):
         if not isinstance(resident, IncrementAssembly):
             return None
         if resident.problem is not self:
@@ -1628,9 +1627,42 @@ class NonLinear(Problem):
             raise RuntimeError("IncrementAssembly is out of sync with problem history")
         return resident
 
+    def _factory_increment_solver(self, factory, options):
+        """Collect a candidate without retaining a legacy factory's installation."""
+        original = self.__assembly
+        named = self._named_increment_solver
+        compiled = self._time_integrators_compiled
+        revision = self._increment_revision
+        try:
+            solver = factory(self, **options)
+            installed = self.__assembly
+        finally:
+            if self.__assembly is not original:
+                self.__assembly = original
+                self._time_integrators_compiled = compiled
+                self._named_increment_solver = named
+                self._increment_revision = revision
+
+        if solver is None:
+            return None, self._resident_assembly(original)
+        if not callable(solver):
+            raise TypeError(
+                "An increment solver factory must return a callable or None"
+            )
+        candidate = solver if isinstance(solver, IncrementAssembly) else installed
+        if installed is not original and installed is not candidate:
+            raise RuntimeError("Factory installed and returned different assemblies")
+        resident = self._resident_assembly(candidate)
+        if candidate is not original and (
+            not isinstance(candidate, IncrementAssembly)
+            or candidate.source is not original
+        ):
+            raise RuntimeError("Factory must wrap the original assembly")
+        return solver, resident
+
     def _prepare_increment_solver(self, solver, options):
         """A resident owns commit and rollback even when a factory wraps it."""
-        resident = self._resident_assembly()
+        resident = self._resident_assembly(self.__assembly)
         named = self._named_increment_solver
         reused = False
         if isinstance(solver, str):
@@ -1645,12 +1677,7 @@ class NonLinear(Problem):
                         "Reset the active IncrementAssembly before changing solver or options"
                     )
                 factory = _load_solver("fedoo.increment_solvers", name)
-                solver = factory(self, **options)
-                resident = self._resident_assembly()
-                if solver is not None and not callable(solver):
-                    raise TypeError(
-                        "An increment solver factory must return a callable or None"
-                    )
+                solver, resident = self._factory_increment_solver(factory, options)
                 named = (
                     _NamedSolver(name, options, solver) if solver is not None else None
                 )
@@ -1680,7 +1707,8 @@ class NonLinear(Problem):
                     raise TypeError(
                         "Wrappers must not define separate commit or rollback hooks"
                     )
-        if reused and solver is not resident:
+        direct_stage = named is None and self.n_iter and solver is not None
+        if (reused or direct_stage) and solver is not resident:
             _validate_reuse(solver, self)
         if resident is not None and (reused or resident._used):
             _validate_reuse(resident, self)
@@ -1866,6 +1894,8 @@ class NonLinear(Problem):
             A name selects a factory from the ``fedoo.increment_solvers``
             entry point group. Fedoo calls the factory before initialization
             and reuses the solver for the same name and options across stages.
+            Return an unattached IncrementAssembly for Fedoo to validate and
+            install, another callable, or None to decline the model.
             Strings, booleans, integers and floats match by type and value.
             Other option values must be the same objects. Keep model inputs
             and options fixed or call :meth:`invalidate_increment_solver`
@@ -1938,25 +1968,40 @@ class NonLinear(Problem):
         commit = getattr(owner, "commit", None)
         rollback = getattr(owner, "rollback", None)
 
-        self.init_bc_start_value()
+        original = self.__assembly
+        installing = resident is not None and resident is not original
+        if installing:
+            compiled = self._time_integrators_compiled
+            previous_named = self._named_increment_solver
+            initialized = self._initialized
+            self.change_assembly(resident, update=False)
+        try:
+            self.init_bc_start_value()
 
-        self.time = self.t0  # time at the begining of the iteration
+            self.time = self.t0  # time at the begining of the iteration
 
-        if not self._initialized:
-            self.initialize()
-        elif not self._time_integrators_compiled and self.time_integrators:
-            # Integrators attached (or the assembly changed) after the first
-            # solved stage: initialize() will not run again, so the transient
-            # weakforms would never be compiled and the stage would silently
-            # run static. Fail loudly instead.
-            raise RuntimeError(
-                "Time integrators were attached or modified after the first "
-                "solve, but they are only compiled when the problem "
-                "initializes. Create a new problem for the transient stage "
-                "(the assembly can be reused)."
-            )
-        if increment_solver is not None:
-            self._check_increment_revision(revision)
+            if not self._initialized:
+                self.initialize()
+            elif not self._time_integrators_compiled and self.time_integrators:
+                # Integrators attached (or the assembly changed) after the first
+                # solved stage: initialize() will not run again, so the transient
+                # weakforms would never be compiled and the stage would silently
+                # run static. Fail loudly instead.
+                raise RuntimeError(
+                    "Time integrators were attached or modified after the first "
+                    "solve, but they are only compiled when the problem "
+                    "initializes. Create a new problem for the transient stage "
+                    "(the assembly can be reused)."
+                )
+            if increment_solver is not None:
+                self._check_increment_revision(revision)
+        except Exception:
+            if installing:
+                self.__assembly = original
+                self._time_integrators_compiled = compiled
+                self._initialized = initialized
+                self._named_increment_solver = previous_named
+            raise
         self._named_increment_solver = named
 
         restart = False  # bool to know if the iteration is another attempt

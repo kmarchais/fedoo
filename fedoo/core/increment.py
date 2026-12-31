@@ -314,12 +314,19 @@ class IncrementAssembly(AssemblyBase):
         )
 
     def accept(self, pb):
-        """Commit the provider's trial and return its output fields.
+        """Prepare a mapping of trial outputs without advancing material history.
 
-        Prepare the returned mapping before irreversibly promoting device state
-        so that commit() can restore host field mappings if publication fails.
+        Legacy providers that promote here must undo promotion in rollback()
+        if field publication fails.
         """
         raise NotImplementedError
+
+    def finalize_accept(self, pb):
+        """Promote trial history after both field mappings have been published.
+
+        If promotion raises, leave the previous history intact or restore it
+        in rollback(). Providers without separate history need no action.
+        """
 
     def commit(self, pb):
         forces = self.global_vector
@@ -334,6 +341,7 @@ class IncrementAssembly(AssemblyBase):
             materialized = dict(fields)
             self.source.sv.update(materialized)
             self.source.sv_start.update(materialized)
+            self.finalize_accept(pb)
         except Exception:
             self.source.sv = sv_backup
             self.source.sv_start = sv_start_backup

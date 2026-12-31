@@ -1,4 +1,5 @@
-# base class
+from dataclasses import dataclass
+
 import numpy as np
 import scipy.sparse as sparse
 
@@ -15,6 +16,38 @@ def _same_sparse(a, b):
         and np.array_equal(a.indices, b.indices)
         and np.array_equal(a.data, b.data)
     )
+
+
+def _readonly(array):
+    return np.asarray(memoryview(array).toreadonly())
+
+
+@dataclass(frozen=True, eq=False)
+class ConstraintView:
+    """Applied constraints for vectors in global DOF order.
+
+    Free DOFs follow the reduced system ordering. Slave DOFs include both
+    blocked DOFs (Dirichlet and orphan) and eliminated MPC DOFs.
+    """
+
+    free_dofs: np.ndarray
+    blocked_dofs: np.ndarray
+    slave_dofs: np.ndarray
+    lifting: np.ndarray
+    has_mpc: bool
+    _projection: sparse.csc_matrix
+
+    def expand_correction(self, correction):
+        """Expand a reduced correction without adding prescribed values."""
+        return self._projection @ correction
+
+    def lift(self, solution):
+        """Expand a reduced solution vector and add prescribed values."""
+        return self.expand_correction(solution) + self.lifting
+
+    def project_residual(self, residual):
+        """Project a full residual by the transpose of the constraint map."""
+        return self._projection.T @ residual
 
 
 class Problem(ProblemBase):
@@ -598,6 +631,22 @@ class Problem(ProblemBase):
         self._orphan_dof_cache = (key, orphans)
         return orphans
 
+    @property
+    def constraints(self) -> ConstraintView:
+        """Read-only view. Fetch a new view after applying boundary conditions."""
+        if not hasattr(self, "_MatCB"):
+            raise RuntimeError(
+                "Call apply_boundary_conditions() before reading constraints"
+            )
+        return ConstraintView(
+            free_dofs=_readonly(self._dof_free),
+            blocked_dofs=_readonly(np.fromiter(self._dof_blocked, dtype=int)),
+            slave_dofs=_readonly(self._dof_slave),
+            lifting=_readonly(self._Xbc),
+            has_mpc=self._MFext is not None,
+            _projection=self._MatCB,
+        )
+
     def apply_boundary_conditions(self, t_fact=1, t_fact_old=None):
         n_dof = self.n_dof
         self._Xbc = np.zeros(n_dof)
@@ -654,6 +703,7 @@ class Problem(ProblemBase):
         orphans = self._get_orphan_dofs().difference(dof_blocked, dof_slave)
         dof_blocked.update(orphans)
 
+        self._dof_blocked = dof_blocked
         dof_slave.update(dof_blocked)
         dof_slave = np.fromiter(dof_slave, int, len(dof_slave))
         # Without MPCs only the constrained indices determine the projection.
@@ -702,7 +752,6 @@ class Problem(ProblemBase):
             data = data[mask]
 
             self._MFext = M
-            self._dof_blocked = dof_blocked
         else:
             self._MFext = None
 
